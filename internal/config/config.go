@@ -42,6 +42,9 @@ type Config struct {
 	Node cloud.Node
 	// DynamoDBTable (DYNAMODB_TABLE) is where routers on AWS coordinate.
 	DynamoDBTable string
+	// LaunchHook (LAUNCH_HOOK) is the lifecycle hook to complete once this router
+	// is ready, if an Auto Scaling group on AWS waits for that.
+	LaunchHook string
 	// Socket (SOCKET) is tailscaled's, or empty for the platform's default.
 	Socket string
 	// SameZoneOnly (SAME_ZONE_ONLY) keeps routers from serving route tables of
@@ -78,6 +81,7 @@ func Parse(environ []string) (*Config, error) {
 			Network: vars.take("NETWORK", ""),
 		},
 		DynamoDBTable: vars.take("DYNAMODB_TABLE", ""),
+		LaunchHook:    vars.take("LAUNCH_HOOK", ""),
 		Socket:        vars.take("SOCKET", ""),
 	}
 

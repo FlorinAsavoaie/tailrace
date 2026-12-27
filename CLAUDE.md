@@ -25,9 +25,9 @@ docker run --rm -p 5000:5000 motoserver/moto
 MOTO_ENDPOINT=http://localhost:5000 make test
 ```
 
-[test/stack.yaml](test/stack.yaml) is the real thing: a VPC with three routers
-and a server behind each. Empty its bucket before deleting it. README.md also
-links to it as the complete example of a setup.
+[test/stack.yaml](test/stack.yaml) is the real thing: a VPC with an Auto
+Scaling group of three routers and a server in each zone. Empty its bucket before
+deleting it. README.md also links to it as the complete example of a setup.
 
 ## Contributing and releasing
 
@@ -61,7 +61,7 @@ version with a hyphen, such as `v1.2.3-rc.1`, becomes a prerelease.
 | `internal/cluster/dynamostore` | keeps that in DynamoDB |
 | `internal/cidr` | include and exclude lists |
 | `internal/cloud` | provider-neutral route tables, routes and nodes |
-| `internal/cloud/awscloud` | those of AWS |
+| `internal/cloud/awscloud` | those of AWS, and what the controller's hooks do there |
 | `internal/tailnet` | a router's status in the tailnet, and address ranges |
 | `internal/tailnet/tailscaled` | talks to the local tailscaled |
 | `internal/reach` | pings the other routers |

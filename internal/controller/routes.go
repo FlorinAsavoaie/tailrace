@@ -83,7 +83,7 @@ func (r *routeSyncer) start(ctx context.Context, now time.Time, owned map[string
 func (r *routeSyncer) finish(res syncResult, now time.Time) {
 	r.busy = false
 	if res.err != nil {
-		delay := min(time.Second<<min(r.failures, 10), maxRetryDelay)
+		delay := retryDelay(r.failures)
 		r.failures++
 		r.next = now.Add(delay)
 		r.log.Error("syncing route tables failed", "retry_in", delay, "err", res.err)
@@ -95,6 +95,11 @@ func (r *routeSyncer) finish(res syncResult, now time.Time) {
 		// Another router that was just replaced might have written last.
 		r.next = now.Add(syncVerifyAfter)
 	}
+}
+
+// retryDelay is how long to wait after a failure that followed so many others.
+func retryDelay(failures int) time.Duration {
+	return min(time.Second<<min(failures, 10), maxRetryDelay)
 }
 
 // sync runs in the background, so it must not touch what start and finish do.

@@ -37,6 +37,8 @@ type sim struct {
 	tables       map[string]*cloud.RouteTable
 	// unserved counts the seconds in which a table's traffic went nowhere.
 	unserved map[string]int
+	hookErr  error // what hooks fail with
+	noTables bool  // whether the route tables can't be read
 }
 
 // As measured with the real thing: the control plane takes this long to notice
@@ -57,6 +59,8 @@ type router struct {
 	joined      time.Time // when it last connected
 	noApprove   bool
 	reconnected bool
+	prepared    int // how often the hooks succeeded since the daemon started
+	readied     int
 
 	advertised []netip.Prefix // tailscaled's preference
 	announced  []netip.Prefix // what the control plane knows of it
@@ -102,8 +106,10 @@ func (r *router) startDaemon() {
 		Destinations: []netip.Prefix{tailnet.IPv4Range()},
 		SameZoneOnly: r.sim.sameZoneOnly,
 	}
-	r.Controller = New(cfg, r.sim, r, r, slog.New(slog.NewTextHandler(r, nil)))
+	r.Controller = New(cfg, r.sim, r, r, hooks{r}, slog.New(slog.NewTextHandler(r, nil)))
 	r.routes.background = func(f func()) { f() }
+	r.hooks.background = func(f func()) { f() }
+	r.prepared, r.readied = 0, 0
 	r.pace.capacity = r.sim.capacity
 	r.running = true
 }
@@ -180,6 +186,11 @@ func (s *sim) run(d time.Duration) {
 			select {
 			case res := <-r.routes.done:
 				r.finishSync(res, s.now)
+			default:
+			}
+			select {
+			case res := <-r.hooks.done:
+				r.hooks.finish(res, s.now)
 			default:
 			}
 			if r.leaving && r.left {
@@ -286,9 +297,33 @@ func (r *router) SetLease(_ context.Context, l cluster.Lease) (bool, error) {
 	return true, nil
 }
 
+// Hooks.
+
+type hooks struct{ r *router }
+
+func (h hooks) Prepare(context.Context) error {
+	if h.r.sim.hookErr == nil {
+		h.r.prepared++
+	}
+	return h.r.sim.hookErr
+}
+
+func (h hooks) Ready(context.Context) error {
+	if !h.r.sim.members[h.r.id].Ready {
+		h.r.sim.t.Errorf("%s calls the ready hook, but the others don't know that it is", h.r.id)
+	}
+	if h.r.sim.hookErr == nil {
+		h.r.readied++
+	}
+	return h.r.sim.hookErr
+}
+
 // Network.
 
 func (s *sim) RouteTables(context.Context) ([]cloud.RouteTable, error) {
+	if s.noTables {
+		return nil, errors.New("cloud is down")
+	}
 	var out []cloud.RouteTable
 	for _, t := range s.tables {
 		c := *t

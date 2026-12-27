@@ -59,7 +59,7 @@ func run(ctx context.Context, args, environ []string, log *slog.Logger) error {
 		Destinations: cfg.Destinations,
 		SameZoneOnly: cfg.SameZoneOnly,
 		DryRun:       cfg.DryRun,
-	}, p.network, ts, p.store, log).Run(ctx, changed, func() bool { return !cfg.DryRun && systemStopping() })
+	}, p.network, ts, p.store, p.hooks, log).Run(ctx, changed, func() bool { return !cfg.DryRun && systemStopping() })
 	return nil
 }
 
