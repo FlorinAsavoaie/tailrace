@@ -24,11 +24,21 @@ func (s Status) ApprovedOf(subnets []netip.Prefix) []netip.Prefix {
 	return slices.DeleteFunc(slices.Clone(subnets), func(p netip.Prefix) bool { return !slices.Contains(s.Approved, p) })
 }
 
-// PrimaryFor reports whether traffic for all of the subnets that this node may
-// be primary for comes to it.
-func (s Status) PrimaryFor(subnets []netip.Prefix) bool {
+// Switched reports whether this node is primary for the subnets themselves, not
+// just for their halves. It ignores subnets that it may not be primary for.
+func (s Status) Switched(subnets []netip.Prefix) bool {
 	approved := s.ApprovedOf(subnets)
 	return len(approved) > 0 && ContainsAll(s.Primary, approved)
+}
+
+// PrimaryFor reports whether traffic for all of the subnets that this node may
+// be primary for comes to it, be it for the subnets themselves or their halves.
+func (s Status) PrimaryFor(subnets []netip.Prefix) bool {
+	approved := s.ApprovedOf(subnets)
+	return len(approved) > 0 && !slices.ContainsFunc(approved, func(p netip.Prefix) bool {
+		h := Halves([]netip.Prefix{p})
+		return !slices.Contains(s.Primary, p) && (len(h) == 0 || !ContainsAll(s.Primary, h))
+	})
 }
 
 // IPv4Range is the range Tailscale assigns node IPv4 addresses from.
@@ -43,4 +53,20 @@ func Routable(subnet netip.Prefix) bool {
 // ContainsAll reports whether set contains every element of subset.
 func ContainsAll(set, subset []netip.Prefix) bool {
 	return !slices.ContainsFunc(subset, func(p netip.Prefix) bool { return !slices.Contains(set, p) })
+}
+
+// Halves returns the two halves of each prefix.
+func Halves(prefixes []netip.Prefix) []netip.Prefix {
+	var out []netip.Prefix
+	for _, p := range prefixes {
+		if p.IsSingleIP() {
+			continue
+		}
+		low := netip.PrefixFrom(p.Addr(), p.Bits()+1)
+		b := p.Addr().AsSlice()
+		b[p.Bits()/8] |= 0x80 >> (p.Bits() % 8)
+		high, _ := netip.AddrFromSlice(b)
+		out = append(out, low, netip.PrefixFrom(high, p.Bits()+1))
+	}
+	return out
 }

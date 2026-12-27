@@ -7,6 +7,7 @@ import (
 
 	"github.com/FlorinAsavoaie/tailrace/internal/cloud"
 	"github.com/FlorinAsavoaie/tailrace/internal/cluster"
+	"github.com/FlorinAsavoaie/tailrace/internal/tailnet"
 )
 
 const (
@@ -22,6 +23,10 @@ func (c *Controller) liveMembers(ctx context.Context, members []cluster.Member, 
 	ctx, cancel := context.WithTimeout(ctx, c.pace.callTimeout())
 	defer cancel()
 	others := c.heartbeats.alive(members, me.ID, c.pace.interval, now)
+	c.departing = map[string]bool{}
+	for _, m := range others {
+		c.departing[m.ID] = m.Leaving
+	}
 
 	var live []cluster.Member
 	for _, m := range others {
@@ -41,14 +46,20 @@ func (c *Controller) liveMembers(ctx context.Context, members []cluster.Member, 
 }
 
 // lead takes and gives up leadership of tables, updating leases, and returns
-// whose subnets to advertise.
-func (c *Controller) lead(ctx context.Context, s snapshot, leases map[string]cluster.Lease) map[string]bool {
-	services := map[string]bool{}
+// what to do about each of them.
+func (c *Controller) lead(ctx context.Context, s snapshot, leases map[string]cluster.Lease) map[string]service {
+	services := map[string]service{}
 	for i, id := range c.tableIDs() {
 		t := c.tables[id]
 		lease := leases[id]
 		lease.Table = id
-		services[id] = c.elect(ctx, s, t, i, &lease)
+		advertise, takeOver := c.elect(ctx, s, t, i, &lease)
+		services[id] = service{
+			advertise: advertise,
+			// Keep the halves until Tailscale has switched the subnets themselves.
+			split: (takeOver || tailnet.ContainsAll(s.advertised, tailnet.Halves(t.Subnets))) &&
+				!s.status.Switched(t.Subnets),
+		}
 		leases[id] = lease
 		if leading := lease.Leader == s.me.ID; leading != c.leading[id] {
 			c.leading[id] = leading
@@ -59,8 +70,9 @@ func (c *Controller) lead(ctx context.Context, s snapshot, leases map[string]clu
 }
 
 // elect decides about the leadership of the n-th table, updating lease if we
-// take it. It returns whether to advertise the table's subnets.
-func (c *Controller) elect(ctx context.Context, s snapshot, t cloud.RouteTable, n int, lease *cluster.Lease) bool {
+// take it. It returns whether to advertise the table's subnets, and whether that
+// is to take over from a leader that is gone.
+func (c *Controller) elect(ctx context.Context, s snapshot, t cloud.RouteTable, n int, lease *cluster.Lease) (advertise, takeOver bool) {
 	me, advertising := s.me, s.advertises(t)
 	find := func(id string) (cluster.Member, bool) {
 		i := slices.IndexFunc(s.live, func(m cluster.Member) bool { return m.ID == id })
@@ -72,7 +84,7 @@ func (c *Controller) elect(ctx context.Context, s snapshot, t cloud.RouteTable, 
 	leader, leaderLive := find(lease.Leader)
 
 	if lease.Leader == me.ID && (me.Healthy || !c.leaving) {
-		return true
+		return true, false
 	}
 	ready := slices.DeleteFunc(slices.Clone(s.live), func(m cluster.Member) bool { return !m.Ready })
 	_, meLive := find(me.ID)
@@ -82,6 +94,8 @@ func (c *Controller) elect(ctx context.Context, s snapshot, t cloud.RouteTable, 
 		// Only the table's own zone is reason enough to replace a live leader.
 		candidate = candidate && me.Zone == t.Zone && leader.Zone != t.Zone && c.readiness.settled(s.now)
 	}
+	// One that is handing over withdraws its routes itself.
+	gone := lease.Leader != "" && !leaderLive && !c.departing[lease.Leader]
 	if candidate {
 		// Become able to serve first. Leading without that helps nobody.
 		if slices.Contains(me.Serving, t.ID) {
@@ -90,10 +104,10 @@ func (c *Controller) elect(ctx context.Context, s snapshot, t cloud.RouteTable, 
 				*lease = next
 			}
 		}
-		return true
+		return true, gone
 	}
 	// Bridge the time until the leader is ready.
-	return advertising && !(leaderLive && slices.Contains(leader.Serving, t.ID))
+	return advertising && !(leaderLive && slices.Contains(leader.Serving, t.ID)), false
 }
 
 // appointSecondaries chooses a secondary for each table we lead, and renews the

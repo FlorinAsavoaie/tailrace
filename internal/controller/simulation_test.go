@@ -25,6 +25,7 @@ type sim struct {
 	members map[string]cluster.Member
 	leases  map[string]cluster.Lease
 	storeOK bool
+	split   bool // whether anybody ever advertised halves
 	tables  map[string]*cloud.RouteTable
 	// unserved counts the seconds in which a table's traffic went nowhere.
 	unserved map[string]int
@@ -168,6 +169,9 @@ func (s *sim) run(d time.Duration) {
 		s.sync()
 		for id, t := range s.tables {
 			p := s.primary(t.Subnets[0])
+			if h := s.primary(tailnet.Halves(t.Subnets)[0]); h != nil {
+				p = h // more specific
+			}
 			i := slices.IndexFunc(t.Routes, func(r cloud.Route) bool { return r.Dest == tailnet.IPv4Range() })
 			if p == nil || !p.connected || i < 0 || t.Routes[i].NextHop != "eni-"+p.id {
 				s.unserved[id]++
@@ -225,6 +229,7 @@ func (r *router) PeerOffline(_ context.Context, addr string) bool {
 func (r *router) AdvertisedRoutes(context.Context) ([]netip.Prefix, error) { return r.advertised, nil }
 func (r *router) Advertise(_ context.Context, routes []netip.Prefix) error {
 	r.advertised = slices.Clone(routes)
+	r.sim.split = r.sim.split || slices.ContainsFunc(routes, func(p netip.Prefix) bool { return p.Bits() == 25 })
 	return nil
 }
 
@@ -358,6 +363,9 @@ func TestShutdownHandsOver(t *testing.T) {
 	}
 	s.wantLeaders(map[string]string{"rtb-a": secondary, "rtb-b": "b", "rtb-c": "c"})
 	s.wantUnserved(map[string]int{"rtb-a": 2})
+	if s.split {
+		t.Error("halves were advertised, which disturbs clients without need")
+	}
 	s.run(5 * time.Minute)
 	s.wantUnserved(nil)
 
@@ -365,6 +373,23 @@ func TestShutdownHandsOver(t *testing.T) {
 	s.run(5 * time.Minute)
 	s.wantLeaders(home)
 	s.wantUnserved(map[string]int{"rtb-a": 2})
+}
+
+func TestTailscaleDown(t *testing.T) {
+	s := started(t)
+	c := s.routers["c"]
+	c.up = false
+	c.cutOff()
+	s.run(2 * time.Minute)
+	s.wantLeaders(map[string]string{"rtb-c": "a"})
+	s.wantUnserved(map[string]int{"rtb-c": 5})
+	if got := s.routers["a"].advertised; len(got) != 2 {
+		t.Errorf("a advertises %v, want no halves any more", got)
+	}
+	s.start("c")
+	s.run(3 * time.Minute)
+	s.wantLeaders(home)
+	s.wantUnserved(map[string]int{"rtb-c": 2})
 }
 
 func TestStoreOutageChangesNothing(t *testing.T) {

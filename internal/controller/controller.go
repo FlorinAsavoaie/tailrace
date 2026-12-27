@@ -68,6 +68,10 @@ type Config struct {
 // several advertising routers it uses. When leadership moves, the old leader
 // keeps advertising until the new one is ready. The table's routes follow once
 // Tailscale has actually switched to the leader.
+//
+// If the old leader is gone, Tailscale may take a minute to notice and to switch.
+// The new one then also advertises each subnet as two halves. Being more
+// specific, they take effect at once.
 type Controller struct {
 	cfg     Config
 	tailnet Tailnet
@@ -82,6 +86,8 @@ type Controller struct {
 
 	pace       pacer
 	heartbeats *heartbeats
+	// departing are the routers that are handing over.
+	departing map[string]bool
 
 	readiness readiness
 	leading   map[string]bool
@@ -169,6 +175,12 @@ func (s snapshot) advertises(t cloud.RouteTable) bool {
 	return len(t.Subnets) > 0 && tailnet.ContainsAll(s.advertised, t.Subnets)
 }
 
+// service is what to do about a route table.
+type service struct {
+	advertise bool // its subnets
+	split     bool // and their halves
+}
+
 func (c *Controller) tick(ctx context.Context, now time.Time) {
 	defer func() { c.routes.start(ctx, now, c.owned) }()
 
@@ -245,14 +257,17 @@ func (c *Controller) exchange(ctx context.Context, me cluster.Member) ([]cluster
 }
 
 // advertise makes tailscaled advertise what the services need.
-func (c *Controller) advertise(ctx context.Context, services map[string]bool, have []netip.Prefix) {
+func (c *Controller) advertise(ctx context.Context, services map[string]service, have []netip.Prefix) {
 	if !c.tablesRead {
 		return // don't withdraw what we just haven't read yet
 	}
 	var want []netip.Prefix
-	for id, advertise := range services {
-		if advertise {
+	for id, s := range services {
+		if s.advertise {
 			want = append(want, c.tables[id].Subnets...)
+			if s.split {
+				want = append(want, tailnet.Halves(c.tables[id].Subnets)...)
+			}
 		}
 	}
 	for _, p := range have {
@@ -290,14 +305,14 @@ func (c *Controller) updateOwned(st tailnet.Status) {
 }
 
 // handedOver reports whether nobody needs us any more.
-func (c *Controller) handedOver(s snapshot, services map[string]bool) bool {
+func (c *Controller) handedOver(s snapshot, services map[string]service) bool {
 	for id, t := range c.tables {
 		if !slices.ContainsFunc(s.live, func(m cluster.Member) bool { return m.ID != s.me.ID }) {
 			continue // there is nobody to hand it over to
 		}
 		// Stay until the control plane has confirmed that our routes are gone.
 		// Otherwise it may not have heard of it, and keep sending traffic here.
-		if services[id] || slices.ContainsFunc(t.Subnets, func(p netip.Prefix) bool { return slices.Contains(s.status.Approved, p) }) {
+		if services[id].advertise || slices.ContainsFunc(t.Subnets, func(p netip.Prefix) bool { return slices.Contains(s.status.Approved, p) }) {
 			return false
 		}
 	}

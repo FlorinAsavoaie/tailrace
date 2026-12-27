@@ -74,7 +74,9 @@ router that is gone.
   "autoApprovers": {"routes": {"10.0.0.0/16": ["tag:aws-router"]}}
   ```
 
-  The routers should also be allowed to see each other in the
+  The rule must cover smaller ranges as well, as this one does, because a router
+  that takes over advertises each subnet as two halves
+  for a while. The routers should also be allowed to see each other in the
   tailnet. Otherwise they can't tell that Tailscale has lost one whose daemon is
   still running.
 - **DynamoDB:** a table with the string keys `cluster` (partition) and `id`
