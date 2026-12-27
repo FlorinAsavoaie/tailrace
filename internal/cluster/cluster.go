@@ -23,6 +23,9 @@ type Member struct {
 	Leaving bool
 	// Serving are the route tables whose subnets it advertises with approval.
 	Serving []string
+	// Unfit are the route tables whose subnets it advertises without getting
+	// them approved.
+	Unfit []string
 	// Unreachable are the routers that it can't reach through Tailscale.
 	Unreachable []string
 }

@@ -68,7 +68,9 @@ router that is gone.
 
 - **Tailnet policy:** `autoApprovers` for the VPC's range. Routers advertise
   another zone's subnets only when they are needed, which is no time to wait for
-  somebody to approve them.
+  somebody to approve them. A router without approval for any of a route table's
+  subnets is passed over. If only some are approved, it serves those and logs a
+  warning about the others.
 
   ```json
   "autoApprovers": {"routes": {"10.0.0.0/16": ["tag:aws-router"]}}

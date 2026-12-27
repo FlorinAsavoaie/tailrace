@@ -36,6 +36,7 @@ type memberRecord struct {
 	Ready       bool     `dynamodbav:"ready"`
 	Leaving     bool     `dynamodbav:"leaving"`
 	Serving     []string `dynamodbav:"serving"`
+	Unfit       []string `dynamodbav:"unfit"`
 	Unreachable []string `dynamodbav:"unreachable"`
 }
 

@@ -98,6 +98,7 @@ func (c *Controller) elect(ctx context.Context, s snapshot, t cloud.RouteTable, 
 		return s.live[i], true
 	}
 	leader, leaderLive := find(lease.Leader)
+	unfit := func(m cluster.Member) bool { return slices.Contains(m.Unfit, t.ID) }
 
 	if lease.Leader == me.ID && (me.Healthy || !c.leaving) {
 		return true, false
@@ -114,10 +115,11 @@ func (c *Controller) elect(ctx context.Context, s snapshot, t cloud.RouteTable, 
 	}
 
 	ready := slices.DeleteFunc(slices.Clone(s.live), func(m cluster.Member) bool { return !m.Ready })
+	fit := slices.DeleteFunc(slices.Clone(ready), unfit)
 	_, meLive := find(me.ID)
 	candidate := meLive && me.Ready && !c.readiness.fenced &&
-		cluster.BestLeader(ready, t.Zone, *lease, n) == me.ID
-	if leaderLive {
+		(cluster.BestLeader(ready, t.Zone, *lease, n) == me.ID || cluster.BestLeader(fit, t.Zone, *lease, n) == me.ID)
+	if leaderLive && !unfit(leader) {
 		// Only the table's own zone is reason enough to replace a live leader.
 		candidate = candidate && me.Zone == t.Zone && leader.Zone != t.Zone && c.readiness.settled(s.now)
 	}

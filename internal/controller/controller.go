@@ -5,6 +5,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"net/netip"
@@ -18,6 +19,10 @@ import (
 )
 
 const (
+	// approvalTimeout is how long to wait for advertised subnets to be approved
+	// before letting another router try.
+	approvalTimeout = 10 * time.Second
+
 	handoverTimeout = 20 * time.Second
 )
 
@@ -96,10 +101,11 @@ type Controller struct {
 	// departing are the routers that are handing over.
 	departing map[string]bool
 
-	readiness readiness
-	leading   map[string]bool
-	leaving   bool
-	left      bool
+	readiness  readiness
+	unapproved map[string]time.Time // since when advertised without approval
+	leading    map[string]bool
+	leaving    bool
+	left       bool
 }
 
 // New returns a Controller that does nothing until Run is called.
@@ -116,6 +122,7 @@ func New(cfg Config, network Network, tn Tailnet, store Store, log *slog.Logger)
 		pace:       newPacer(),
 		heartbeats: newHeartbeats(),
 		reach:      reach.New(tn.Ping),
+		unapproved: map[string]time.Time{},
 		leading:    map[string]bool{},
 	}
 }
@@ -246,13 +253,38 @@ func (c *Controller) heartbeat(s snapshot, online bool) cluster.Member {
 	if online {
 		me.Unreachable = c.reach.Lost()
 	}
+	var unapproved []netip.Prefix
 	for _, id := range c.tableIDs() {
-		// Tailscale decides about all of a table's subnets at once, so if some are
-		// approved, there is no point in waiting for the others.
-		if t := c.tables[id]; s.advertises(t) && len(s.status.ApprovedOf(t.Subnets)) > 0 {
+		t := c.tables[id]
+		advertising, approved := s.advertises(t), s.status.ApprovedOf(t.Subnets)
+		if !advertising || len(approved) == len(t.Subnets) {
+			delete(c.unapproved, id)
+		} else if c.unapproved[id].IsZero() {
+			c.unapproved[id] = s.now
+		}
+		since := c.unapproved[id]
+		waited := !since.IsZero() && s.now.Sub(since) >= approvalTimeout
+		// Tailscale decides about all of them at once, so if some are approved,
+		// there is no point in waiting for the others.
+		if advertising && len(approved) > 0 {
 			me.Serving = append(me.Serving, id)
+			if waited {
+				unapproved = append(unapproved, slices.DeleteFunc(slices.Clone(t.Subnets), func(p netip.Prefix) bool { return slices.Contains(approved, p) })...)
+			}
+		} else if waited {
+			me.Unfit = append(me.Unfit, id)
 		}
 	}
+	var partly error
+	if len(unapproved) > 0 {
+		partly = fmt.Errorf("subnets %v", unapproved)
+	}
+	c.changes.log("unapproved", partly, "some advertised subnets are not approved in Tailscale, so only the others are served", "all advertised subnets of the tables served are approved")
+	var unfit error
+	if len(me.Unfit) > 0 {
+		unfit = fmt.Errorf("route tables %v", me.Unfit)
+	}
+	c.changes.log("unfit", unfit, "advertised subnets are not approved in Tailscale, so this router can't serve them", "advertised subnets are approved")
 	return me
 }
 
@@ -355,6 +387,7 @@ func (c *Controller) finishSync(r syncResult, now time.Time) {
 				c.log.Info("not serving route table any more", "table", id)
 				delete(c.owned, id)
 				delete(c.leading, id)
+				delete(c.unapproved, id)
 			}
 		}
 		c.tables = tables

@@ -25,9 +25,10 @@ type sim struct {
 	members map[string]cluster.Member
 	leases  map[string]cluster.Lease
 	storeOK bool
-	noPing  bool   // the tailnet doesn't let routers ping each other
-	mute    string // a router that works but doesn't answer pings
-	split   bool   // whether anybody ever advertised halves
+	refused []netip.Prefix // what is never approved
+	noPing  bool           // the tailnet doesn't let routers ping each other
+	mute    string         // a router that works but doesn't answer pings
+	split   bool           // whether anybody ever advertised halves
 	tables  map[string]*cloud.RouteTable
 	// unserved counts the seconds in which a table's traffic went nowhere.
 	unserved map[string]int
@@ -49,6 +50,7 @@ type router struct {
 	connected   bool      // tailscaled to the control plane
 	since       time.Time // when connected last changed
 	joined      time.Time // when it last connected
+	noApprove   bool
 	reconnected bool
 
 	advertised []netip.Prefix // tailscaled's preference
@@ -114,10 +116,12 @@ func (r *router) controlOnline() bool {
 	return r.connected || !r.since.IsZero() && r.sim.now.Sub(r.since) < controlNotices
 }
 
+func (s *sim) refuses(p netip.Prefix) bool { return slices.ContainsFunc(s.refused, p.Overlaps) }
+
 func (s *sim) primary(p netip.Prefix) *router {
 	var best *router
 	for _, r := range s.routers {
-		if r.controlOnline() && slices.Contains(r.announced, p) && (best == nil || r.joined.Before(best.joined) || r.joined.Equal(best.joined) && r.id < best.id) {
+		if r.controlOnline() && !r.noApprove && !s.refuses(p) && slices.Contains(r.announced, p) && (best == nil || r.joined.Before(best.joined) || r.joined.Equal(best.joined) && r.id < best.id) {
 			best = r
 		}
 	}
@@ -137,7 +141,9 @@ func (s *sim) sync() {
 		}
 		view := tailnet.Status{Addr: r.id}
 		for _, p := range r.announced {
-			view.Approved = append(view.Approved, p)
+			if !r.noApprove && !s.refuses(p) {
+				view.Approved = append(view.Approved, p)
+			}
 			if s.primary(p) == r {
 				view.Primary = append(view.Primary, p)
 			}
@@ -563,6 +569,22 @@ func TestDaemonRestartChangesNothing(t *testing.T) {
 	s.wantUnserved(nil)
 }
 
+func TestUnapprovedRouterDoesNotBlock(t *testing.T) {
+	s := newSim(t)
+	s.start("a").noApprove = true
+	s.start("b")
+	s.start("c")
+	s.run(3 * time.Minute)
+	if l := s.leases["rtb-a"].Leader; l != "b" && l != "c" {
+		t.Errorf("rtb-a is led by %q, want another router than its own", l)
+	}
+	clear(s.unserved)
+	s.routers["a"].noApprove = false
+	s.run(3 * time.Minute)
+	s.wantLeaders(home)
+	s.wantUnserved(map[string]int{"rtb-a": 2})
+}
+
 func TestExitNodeIsPreserved(t *testing.T) {
 	s := newSim(t)
 	all := netip.MustParsePrefix("0.0.0.0/0")
@@ -617,6 +639,29 @@ func TestDeadRouteIsReplaced(t *testing.T) {
 	s.run(time.Minute)
 	if got := s.tables["rtb-a"].Routes[0].NextHop; got != "eni-a" {
 		t.Errorf("next hop = %q, want eni-a", got)
+	}
+}
+
+// One subnet without approval must neither keep the others in its route table
+// from being served, nor slow down taking them over.
+func TestPartlyApprovedTable(t *testing.T) {
+	s := newSim(t)
+	bad := netip.MustParsePrefix("10.0.99.0/24")
+	s.refused = []netip.Prefix{bad}
+	s.tables["rtb-b"].Subnets = append(s.tables["rtb-b"].Subnets, bad)
+	for _, id := range []string{"a", "b", "c"} {
+		s.start(id)
+	}
+	s.run(3 * time.Minute)
+	s.wantLeaders(home)
+	clear(s.unserved)
+	secondary := s.leases["rtb-b"].Secondary
+	s.routers["b"].crash()
+	s.run(3 * time.Minute)
+	s.wantLeaders(map[string]string{"rtb-b": secondary})
+	s.wantUnserved(map[string]int{"rtb-b": 8})
+	if got := s.routers[secondary].advertised; len(got) != 3 {
+		t.Errorf("%s advertises %v, want no halves any more", secondary, got)
 	}
 }
 

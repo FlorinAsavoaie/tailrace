@@ -22,7 +22,7 @@ func TestAttributeNames(t *testing.T) {
 		record any
 		want   []string
 	}{
-		{memberRecord{}, []string{"addr", "az", "beat", "healthy", "leaving", "ready", "serving", "unreachable"}},
+		{memberRecord{}, []string{"addr", "az", "beat", "healthy", "leaving", "ready", "serving", "unfit", "unreachable"}},
 		{leaseRecord{}, []string{"expires", "leader", "secondary", "term"}},
 	} {
 		item, err := attributevalue.MarshalMap(tt.record)
