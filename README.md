@@ -141,11 +141,17 @@ a router with its Tailscale state in memory logs in again after a reboot.
 
 ## Installing
 
+Download the binary for your architecture and `tailrace.service` from the
+[latest release](https://github.com/FlorinAsavoaie/tailrace/releases/latest), and
+check that they were built from this repository:
+
 ```sh
-make build   # dist/tailrace-linux-{amd64,arm64}
+gh attestation verify tailrace-linux-arm64 --repo FlorinAsavoaie/tailrace
+gh attestation verify tailrace.service --repo FlorinAsavoaie/tailrace
 ```
 
-Install it as `/usr/local/bin/tailrace` along with
+Or build it yourself with `make build`, which writes to `dist`. Install the
+binary as `/usr/local/bin/tailrace` along with
 [the systemd unit](deploy/systemd/tailrace.service).
 
 The daemon owns the list of advertised routes and removes everything else from

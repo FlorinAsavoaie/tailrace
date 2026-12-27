@@ -29,6 +29,27 @@ MOTO_ENDPOINT=http://localhost:5000 make test
 and a server behind each. Empty its bucket before deleting it. README.md also
 links to it as the complete example of a setup.
 
+## Contributing and releasing
+
+`main` only changes by pull requests, which are squashed and need signed commits
+and passing checks. The checks are the jobs of
+[ci.yml](.github/workflows/ci.yml) and CodeQL, which is set up in the
+repository's settings. The ruleset of `main` requires the jobs by name, so rename
+them in both places.
+
+Actions must be pinned to a full commit hash, and only those of GitHub and the
+ones listed in the settings under Actions may run.
+
+To release, push a signed tag of a commit on `main`:
+
+```sh
+git tag -s v1.2.3 -m v1.2.3 && git push origin v1.2.3
+```
+
+[release.yml](.github/workflows/release.yml) builds and publishes it. Neither tags
+nor releases can be changed afterwards, so fix a bad one with a new version. A
+version with a hyphen, such as `v1.2.3-rc.1`, becomes a prerelease.
+
 ## How the code is organized
 
 | Package | |
