@@ -36,6 +36,8 @@ All names start with `TAILRACE_`. Lists are separated by commas.
 | Variable | Default | |
 |---|---|---|
 | `DYNAMODB_TABLE` | required on AWS | where the routers coordinate |
+| `INCLUDE_CIDRS` | everything | advertises only what is in these ranges |
+| `EXCLUDE_CIDRS` | nothing | doesn't advertise what is in these ranges, even if included |
 | `DESTINATIONS` | `100.64.0.0/10` | what the network reaches through the tailnet; add `fd7a:115c:a1e0::/48` for IPv6 |
 | `CLUSTER` | `default` | separates groups sharing a DynamoDB table |
 | `PROVIDER` | `aws` | the cloud; there is only this one so far |
@@ -54,15 +56,27 @@ use them is up to Tailscale: `autoApprovers` decide which are routed, and the
 access rules who reaches them. The rules of a new tailnet allow everything, so
 review them first.
 
+`INCLUDE_CIDRS` and `EXCLUDE_CIDRS` narrow that down: what is advertised is the
+VPC's subnets, limited to the former if it is set, without the latter. A subnet
+that is only partly selected is split. The lists must be the same on all routers.
+They decide what is advertised and are no replacement for access rules.
+
 Subnets in Tailscale's own ranges, which include `100.64.0.0/10`, are never
 advertised. New subnets and route tables are noticed within 2 minutes.
 
-The daemon leaves route tables alone that already lead a destination to something
-other than a network interface, such as a transit gateway, and doesn't advertise
-their subnets. It logs a warning about them.
+The daemon leaves the routes of these route tables alone, and doesn't advertise
+their subnets:
+
+- those without any selected subnet. It doesn't remove a route that it created
+  before you excluded them;
+- those that already lead a destination to something other than a network
+  interface, such as a transit gateway. It logs a warning about them.
 
 It does replace routes that lead to any network interface, since that may be a
 router that is gone.
+
+Two groups of routers can share a VPC if they have different `CLUSTER` names and
+their lists don't select subnets of the same route table.
 
 ## Requirements
 
@@ -86,7 +100,8 @@ router that is gone.
   tables that no longer exist leave items behind forever.
 - **IAM:** `ec2:DescribeRouteTables` and `ec2:DescribeSubnets` on `*`;
   `ec2:CreateRoute` and `ec2:ReplaceRoute` on the VPC's route tables, which the
-  condition key `ec2:Vpc` can express;
+  condition key `ec2:Vpc` can express. If you allow fewer, exclude the subnets of
+  the others;
   `dynamodb:Query`, `PutItem` and `DeleteItem` on the DynamoDB table.
 - **Instance:** source/destination check disabled, IP forwarding enabled.
 - **DNS:** `tailscale set --accept-dns=false`. Otherwise the router's DNS goes

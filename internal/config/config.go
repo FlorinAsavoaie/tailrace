@@ -29,6 +29,10 @@ type Config struct {
 	Provider Provider
 	// Cluster (CLUSTER) separates groups of routers that share a store.
 	Cluster string
+	// IncludeCIDRs (INCLUDE_CIDRS) and ExcludeCIDRs (EXCLUDE_CIDRS) limit what
+	// is advertised to the tailnet: only what is in the former, unless it is
+	// empty, and nothing that is in the latter.
+	IncludeCIDRs, ExcludeCIDRs []netip.Prefix
 	// Destinations (DESTINATIONS) are the routes in the network's route tables
 	// that lead to the tailnet.
 	Destinations []netip.Prefix
@@ -94,6 +98,11 @@ func Parse(environ []string) (*Config, error) {
 		return out
 	}
 	cfg.Destinations = prefixes("DESTINATIONS", tailnet.IPv4Range().String())
+	cfg.IncludeCIDRs = prefixes("INCLUDE_CIDRS", "")
+	cfg.ExcludeCIDRs = prefixes("EXCLUDE_CIDRS", "")
+	if slices.ContainsFunc(cfg.IncludeCIDRs, func(p netip.Prefix) bool { return p.Bits() == 0 }) {
+		fail("INCLUDE_CIDRS", "a default route is not supported, leave it empty to include everything")
+	}
 	if len(cfg.Destinations) == 0 && len(errs) == 0 {
 		fail("DESTINATIONS", "contains no CIDR")
 	}

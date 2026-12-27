@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/FlorinAsavoaie/tailrace/internal/cidr"
 	"github.com/FlorinAsavoaie/tailrace/internal/config"
 	"github.com/FlorinAsavoaie/tailrace/internal/controller"
 	"github.com/FlorinAsavoaie/tailrace/internal/tailnet/tailscaled"
@@ -53,6 +54,7 @@ func run(ctx context.Context, args, environ []string, log *slog.Logger) error {
 
 	controller.New(controller.Config{
 		Node:         p.node,
+		Filter:       cidr.Filter{Include: cfg.IncludeCIDRs, Exclude: cfg.ExcludeCIDRs},
 		Destinations: cfg.Destinations,
 	}, p.network, ts, p.store, log).Run(ctx, changed, systemStopping)
 	return nil

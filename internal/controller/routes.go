@@ -110,7 +110,10 @@ func (r *routeSyncer) sync(ctx context.Context, owned []string) (res syncResult)
 	slices.SortFunc(tables, func(a, b cloud.RouteTable) int { return strings.Compare(a.ID, b.ID) })
 	var errs []error
 	for _, t := range tables {
-		t.Subnets = slices.DeleteFunc(slices.Clone(t.Subnets), func(p netip.Prefix) bool { return !tailnet.Routable(p) })
+		subnets := slices.DeleteFunc(slices.Clone(t.Subnets), func(p netip.Prefix) bool { return !tailnet.Routable(p) })
+		if t.Subnets, err = r.cfg.Filter.Apply(subnets); err != nil {
+			return syncResult{err: err}
+		}
 		if len(t.Subnets) == 0 {
 			continue
 		}

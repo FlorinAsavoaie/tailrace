@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlorinAsavoaie/tailrace/internal/cidr"
 	"github.com/FlorinAsavoaie/tailrace/internal/cloud"
 	"github.com/FlorinAsavoaie/tailrace/internal/cluster"
 	"github.com/FlorinAsavoaie/tailrace/internal/tailnet"
@@ -25,6 +26,7 @@ type sim struct {
 	members map[string]cluster.Member
 	leases  map[string]cluster.Lease
 	storeOK bool
+	filter  cidr.Filter
 	refused []netip.Prefix // what is never approved
 	noPing  bool           // the tailnet doesn't let routers ping each other
 	mute    string         // a router that works but doesn't answer pings
@@ -93,6 +95,7 @@ func (r *router) startDaemon() {
 	r.view.Current = false
 	cfg := Config{
 		Node:         cloud.Node{ID: r.id, Zone: r.id[:1], NextHop: "eni-" + r.id},
+		Filter:       r.sim.filter,
 		Destinations: []netip.Prefix{tailnet.IPv4Range()},
 	}
 	r.Controller = New(cfg, r.sim, r, r, slog.New(slog.NewTextHandler(r, nil)))
@@ -639,6 +642,25 @@ func TestDeadRouteIsReplaced(t *testing.T) {
 	s.run(time.Minute)
 	if got := s.tables["rtb-a"].Routes[0].NextHop; got != "eni-a" {
 		t.Errorf("next hop = %q, want eni-a", got)
+	}
+}
+
+func TestFilter(t *testing.T) {
+	s := newSim(t)
+	s.filter = cidr.Filter{
+		Include: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/23")}, // a and b
+		Exclude: []netip.Prefix{netip.MustParsePrefix("10.0.1.0/25")}, // half of b
+	}
+	for _, id := range []string{"a", "b", "c"} {
+		s.start(id)
+	}
+	s.run(3 * time.Minute)
+	s.wantLeaders(map[string]string{"rtb-a": "a", "rtb-b": "b", "rtb-c": ""})
+	if got, want := s.routers["b"].advertised, []netip.Prefix{netip.MustParsePrefix("10.0.1.128/25")}; !slices.Equal(got, want) {
+		t.Errorf("b advertises %v, want %v", got, want)
+	}
+	if got := s.tables["rtb-c"].Routes; len(got) != 2 {
+		t.Errorf("rtb-c has routes %+v, want them untouched", got)
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/FlorinAsavoaie/tailrace/internal/cidr"
 	"github.com/FlorinAsavoaie/tailrace/internal/cloud"
 	"github.com/FlorinAsavoaie/tailrace/internal/cluster"
 	"github.com/FlorinAsavoaie/tailrace/internal/reach"
@@ -67,6 +68,7 @@ type Store interface {
 // routers.
 type Config struct {
 	Node         cloud.Node
+	Filter       cidr.Filter    // which addresses to advertise
 	Destinations []netip.Prefix // the routes that lead to the tailnet
 }
 

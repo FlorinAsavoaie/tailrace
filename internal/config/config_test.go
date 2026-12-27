@@ -13,6 +13,7 @@ func TestParseDefaults(t *testing.T) {
 	got, err := Parse([]string{
 		"PATH=/bin",
 		"TAILRACE_DYNAMODB_TABLE=x",
+		"TAILRACE_EXCLUDE_CIDRS=10.0.0.0/24, fd00::/64,",
 		"TAILRACE_CLUSTER=",
 	})
 	if err != nil {
@@ -20,6 +21,7 @@ func TestParseDefaults(t *testing.T) {
 	}
 	want := &Config{
 		Provider: AWS, Cluster: "default", DynamoDBTable: "x",
+		ExcludeCIDRs: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24"), netip.MustParsePrefix("fd00::/64")},
 		Destinations: []netip.Prefix{netip.MustParsePrefix("100.64.0.0/10")},
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -32,8 +34,9 @@ func TestParseEverything(t *testing.T) {
 		"TAILRACE_PROVIDER=aws",
 		"TAILRACE_CLUSTER=blue",
 		"TAILRACE_DYNAMODB_TABLE=x",
+		"TAILRACE_INCLUDE_CIDRS=10.0.0.0/8",
 		"TAILRACE_NETWORK=vpc-1",
-		"TAILRACE_DESTINATIONS=100.64.0.0/10, fd7a:115c:a1e0::/48",
+		"TAILRACE_DESTINATIONS=100.64.0.0/10,fd7a:115c:a1e0::/48",
 		"TAILRACE_INSTANCE_ID=i-1",
 		"TAILRACE_ZONE=eu-central-1a",
 		"TAILRACE_NEXT_HOP=eni-1",
@@ -43,7 +46,7 @@ func TestParseEverything(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := &Config{
-		Provider: AWS, Cluster: "blue", DynamoDBTable: "x",
+		Provider: AWS, Cluster: "blue", DynamoDBTable: "x", IncludeCIDRs: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
 		Destinations: []netip.Prefix{netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("fd7a:115c:a1e0::/48")},
 		Node:         cloud.Node{ID: "i-1", Zone: "eu-central-1a", NextHop: "eni-1", Network: "vpc-1"},
 		Socket:       "/run/ts.sock",
@@ -63,6 +66,8 @@ func TestParseRejects(t *testing.T) {
 		"unknown variable": {[]string{table, "ROUTE_TABLES=x"}, []string{"ROUTE_TABLES: unknown variable"}},
 		"unknown provider": {[]string{"PROVIDER=dc"}, []string{`unknown provider "dc"`}},
 		"host bits":        {[]string{table, "DESTINATIONS=100.64.0.1/10"}, []string{"did you mean 100.64.0.0/10"}},
+		"include all":      {[]string{table, "INCLUDE_CIDRS=0.0.0.0/0"}, []string{"INCLUDE_CIDRS: a default route"}},
+		"exclude typo":     {[]string{table, "EXCLUDE_CIDRS=10.0.0.1/8"}, []string{"EXCLUDE_CIDRS: ", "10.0.0.0/8"}},
 		"not a CIDR":       {[]string{table, "DESTINATIONS=tailnet"}, []string{"DESTINATIONS: "}},
 		"only commas":      {[]string{table, "DESTINATIONS=,"}, []string{"contains no CIDR"}},
 	} {
