@@ -196,3 +196,22 @@ More routers need more units: beyond three per unit, the daemon warns that the
 capacity is too small. The numbers hold for up to about a dozen routers with a
 route table each. Beyond that every read costs more. Watch the table's
 `WriteThrottleEvents` and `ReadThrottleEvents`.
+
+## What a failover costs
+
+Measured with 100 busy and 20 idle TCP connections per zone, from a MacBook. It gives
+up on a busy connection after about 19 seconds without an answer.
+
+| What happens to the router | Path down | Connections lost |
+|---|---|---|
+| Clean reboot | 0.8 s | none |
+| Takes its zone back | 0.8–1.0 s | none |
+| `tailscale down` | 1.4 s | none |
+| Crash | 4.7–4.9 s | none |
+| Tailscale cut off, machine still running | 4.7 s | none |
+| The same, with only one other router left | until Tailscale notices, once 69 s | all busy ones |
+
+When a router fails without handing over, connections to the other zones are
+affected too: they stall for about 0.6 s, once or twice, and a few new ones fail.
+The likely cause is the client's Tailscale updating its routes. Only a Mac was
+tested as the client.
