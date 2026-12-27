@@ -33,9 +33,9 @@ links to it as the complete example of a setup.
 
 `main` only changes by pull requests, which are squashed and need signed commits
 and passing checks. The checks are the jobs of
-[ci.yml](.github/workflows/ci.yml) and CodeQL, which is set up in the
-repository's settings. The ruleset of `main` requires the jobs by name, so rename
-them in both places.
+[ci.yml](.github/workflows/ci.yml), which the ruleset of `main` requires by
+name, so rename them in both places, and the results of
+[CodeQL](.github/workflows/codeql.yml).
 
 Actions must be pinned to a full commit hash, and only those of GitHub and the
 ones listed in the settings under Actions may run.
