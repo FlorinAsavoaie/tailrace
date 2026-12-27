@@ -7,6 +7,7 @@ import (
 	"errors"
 	"maps"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -28,16 +29,17 @@ const (
 // memberRecord is how a cluster.Member is stored. Routers of different versions
 // share a table during an upgrade, so attributes must not be renamed.
 type memberRecord struct {
-	ID          string   `dynamodbav:"-"` // part of the key
-	Zone        string   `dynamodbav:"az"`
-	Addr        string   `dynamodbav:"addr"`
-	Beat        int64    `dynamodbav:"beat"`
-	Healthy     bool     `dynamodbav:"healthy"`
-	Ready       bool     `dynamodbav:"ready"`
-	Leaving     bool     `dynamodbav:"leaving"`
-	Serving     []string `dynamodbav:"serving"`
-	Unfit       []string `dynamodbav:"unfit"`
-	Unreachable []string `dynamodbav:"unreachable"`
+	ID          string        `dynamodbav:"-"` // part of the key
+	Zone        string        `dynamodbav:"az"`
+	Addr        string        `dynamodbav:"addr"`
+	Beat        int64         `dynamodbav:"beat"`
+	Interval    time.Duration `dynamodbav:"interval"`
+	Healthy     bool          `dynamodbav:"healthy"`
+	Ready       bool          `dynamodbav:"ready"`
+	Leaving     bool          `dynamodbav:"leaving"`
+	Serving     []string      `dynamodbav:"serving"`
+	Unfit       []string      `dynamodbav:"unfit"`
+	Unreachable []string      `dynamodbav:"unreachable"`
 }
 
 // leaseRecord is how a cluster.Lease is stored. The same applies.
@@ -55,6 +57,10 @@ type Store struct {
 	client  *dynamodb.Client
 	table   string
 	cluster string
+
+	mu sync.Mutex
+	// What the last ones consumed, in capacity units.
+	heartbeatUnits, loadUnits float64
 }
 
 // New returns the Store of the named cluster in a DynamoDB table, which several
@@ -79,6 +85,29 @@ func (s *Store) item(id string, v any) (map[string]types.AttributeValue, error) 
 	return item, nil
 }
 
+// Capacity returns how many heartbeats and Loads per second the table can take,
+// or 0 if it is billed on demand. That depends on how many units the last ones
+// consumed: one for each KB of a heartbeat, and for every 4 KB of a cluster.
+func (s *Store) Capacity(ctx context.Context) (float64, error) {
+	out, err := s.client.DescribeTable(ctx, &dynamodb.DescribeTableInput{TableName: &s.table})
+	if err != nil {
+		return 0, err
+	}
+	if b := out.Table.BillingModeSummary; b != nil && b.BillingMode == types.BillingModePayPerRequest {
+		return 0, nil
+	}
+	t := out.Table.ProvisionedThroughput
+	if t == nil {
+		return 0, errors.New("the table's description lacks its capacity")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return min(
+		float64(aws.ToInt64(t.ReadCapacityUnits))/max(s.loadUnits, 1),
+		float64(aws.ToInt64(t.WriteCapacityUnits))/max(s.heartbeatUnits, 1),
+	), nil
+}
+
 // Heartbeat publishes m.
 func (s *Store) Heartbeat(ctx context.Context, m cluster.Member) error {
 	item, err := s.item(memberPrefix+m.ID, memberRecord(m))
@@ -88,8 +117,23 @@ func (s *Store) Heartbeat(ctx context.Context, m cluster.Member) error {
 	if item["expires"], err = attributevalue.Marshal(time.Now().Add(memberExpiry).Unix()); err != nil {
 		return err
 	}
-	_, err = s.client.PutItem(ctx, &dynamodb.PutItemInput{TableName: &s.table, Item: item})
-	return err
+	out, err := s.client.PutItem(ctx, &dynamodb.PutItemInput{
+		TableName: &s.table, Item: item, ReturnConsumedCapacity: types.ReturnConsumedCapacityTotal,
+	})
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.heartbeatUnits = consumed(out.ConsumedCapacity)
+	return nil
+}
+
+func consumed(c *types.ConsumedCapacity) float64 {
+	if c == nil {
+		return 0
+	}
+	return aws.ToFloat64(c.CapacityUnits)
 }
 
 // Leave removes the heartbeat of the given member.
@@ -102,9 +146,11 @@ func (s *Store) Leave(ctx context.Context, id string) error {
 func (s *Store) Load(ctx context.Context) ([]cluster.Member, map[string]cluster.Lease, error) {
 	var members []cluster.Member
 	leases := map[string]cluster.Lease{}
+	units := 0.0
 	pages := dynamodb.NewQueryPaginator(s.client, &dynamodb.QueryInput{
 		TableName:                 &s.table,
 		ConsistentRead:            aws.Bool(true),
+		ReturnConsumedCapacity:    types.ReturnConsumedCapacityTotal,
 		KeyConditionExpression:    aws.String("#c = :c"),
 		ExpressionAttributeNames:  map[string]string{"#c": "cluster"},
 		ExpressionAttributeValues: map[string]types.AttributeValue{":c": &types.AttributeValueMemberS{Value: s.cluster}},
@@ -114,6 +160,7 @@ func (s *Store) Load(ctx context.Context) ([]cluster.Member, map[string]cluster.
 		if err != nil {
 			return nil, nil, err
 		}
+		units += consumed(page.ConsumedCapacity)
 		for _, item := range page.Items {
 			var id string
 			if err := attributevalue.Unmarshal(item["id"], &id); err != nil {
@@ -134,6 +181,9 @@ func (s *Store) Load(ctx context.Context) ([]cluster.Member, map[string]cluster.
 			}
 		}
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loadUnits = units
 	return members, leases, nil
 }
 

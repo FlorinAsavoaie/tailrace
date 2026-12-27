@@ -5,6 +5,31 @@ import (
 	"time"
 )
 
+func TestPaceFollowsCapacity(t *testing.T) {
+	for _, tt := range []struct {
+		capacity float64
+		routers  int
+		want     time.Duration
+		tight    bool
+	}{
+		{0, 3, 2 * time.Second, false}, // no limit
+		{1, 3, 4 * time.Second, false},
+		{2, 3, 2 * time.Second, false},
+		{3, 3, 1333 * time.Millisecond, false},
+		{4, 3, time.Second, false},
+		{100, 3, time.Second, false},
+		{1, 1, 1333 * time.Millisecond, false},
+		{1, 4, 4 * time.Second, true},
+	} {
+		p := newPacer()
+		p.capacity = tt.capacity
+		err := p.adapt(tt.routers)
+		if p.interval != tt.want || p.tight != tt.tight || (err != nil) != tt.tight {
+			t.Errorf("%+v: interval = %s, tight = %v, err = %v", tt, p.interval, p.tight, err)
+		}
+	}
+}
+
 func TestPaceBacksOff(t *testing.T) {
 	p := newPacer()
 	start := time.Unix(1e9, 0)
@@ -33,6 +58,10 @@ func TestPaceBacksOff(t *testing.T) {
 	p.wait(nil, start.Add(635*time.Second))
 	if got := p.wait([]string{"b"}, start.Add(645*time.Second)); got != 2*time.Second {
 		t.Errorf("wait = %s when b was lost just before, want 2s", got)
+	}
+	p.tight = true
+	if got := p.wait([]string{"c"}, start.Add(time.Hour)); got != 2*time.Second {
+		t.Errorf("wait = %s without capacity to spare, want 2s", got)
 	}
 }
 

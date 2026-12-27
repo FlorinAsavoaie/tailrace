@@ -104,7 +104,7 @@ their lists don't select subnets of the same route table.
   `ec2:CreateRoute` and `ec2:ReplaceRoute` on the VPC's route tables, which the
   condition key `ec2:Vpc` can express. If you allow fewer, exclude the subnets of
   the others;
-  `dynamodb:Query`, `PutItem` and `DeleteItem` on the DynamoDB table.
+  `dynamodb:DescribeTable`, `Query`, `PutItem` and `DeleteItem` on the DynamoDB table.
 - **Instance:** source/destination check disabled, IP forwarding enabled.
 - **DNS:** `tailscale set --accept-dns=false`. Otherwise the router's DNS goes
   through tailscaled, and the daemon can't reach AWS while that is down.
@@ -145,3 +145,27 @@ every non-default setting.
   The daemon warns about route tables that nobody may serve.
 - **Without DynamoDB** everything stays as it is, but nobody takes over from a
   router that fails.
+
+## Cost of DynamoDB
+
+The capacity of the DynamoDB table decides how often the routers check in, and so
+both the cost and how soon they notice a missing heartbeat. There is nothing to
+configure in the daemon, which adapts to the capacity.
+For three routers, at the prices of us-east-1:
+
+| Read and write units, each | Per month | Heartbeat | Gone after |
+|---|---|---|---|
+| 1 | $0.57 | 4 s | 20 s |
+| 2 | $1.14 | 2 s | 10 s |
+| 3 | $1.71 | 1.3 s | 7 s |
+| 4 or more | from $2.28 | 1 s | 5 s |
+| on demand | about $3 | 2 s | 10 s |
+
+With three or more routers, a failure is usually noticed sooner by other means, so
+the difference matters most when only two are left. The shorter the time, the more
+likely a short outage of DynamoDB causes a needless failover.
+
+More routers need more units: beyond three per unit, the daemon warns that the
+capacity is too small. The numbers hold for up to about a dozen routers with a
+route table each. Beyond that every read costs more. Watch the table's
+`WriteThrottleEvents` and `ReadThrottleEvents`.

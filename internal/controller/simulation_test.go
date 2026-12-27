@@ -30,6 +30,7 @@ type sim struct {
 	sameZoneOnly bool
 	filter       cidr.Filter
 	refused      []netip.Prefix // what is never approved
+	capacity     float64        // of the store
 	noPing       bool           // the tailnet doesn't let routers ping each other
 	mute         string         // a router that works but doesn't answer pings
 	split        bool           // whether anybody ever advertised halves
@@ -103,6 +104,7 @@ func (r *router) startDaemon() {
 	}
 	r.Controller = New(cfg, r.sim, r, r, slog.New(slog.NewTextHandler(r, nil)))
 	r.routes.background = func(f func()) { f() }
+	r.pace.capacity = r.sim.capacity
 	r.running = true
 }
 
@@ -268,7 +270,8 @@ func (r *router) Heartbeat(_ context.Context, m cluster.Member) error {
 	r.sim.members[m.ID] = m
 	return nil
 }
-func (r *router) Leave(context.Context, string) error { return nil }
+func (r *router) Capacity(context.Context) (float64, error) { return r.sim.capacity, nil }
+func (r *router) Leave(context.Context, string) error       { return nil }
 func (r *router) Load(context.Context) ([]cluster.Member, map[string]cluster.Lease, error) {
 	if !r.sim.storeOK {
 		return nil, nil, errors.New("store is down")
@@ -824,4 +827,71 @@ func TestSameZoneOnlyLeavesMixedTablesAlone(t *testing.T) {
 	if got := s.routers["c"].advertised; len(got) != 0 {
 		t.Errorf("c advertises %v, want nothing", got)
 	}
+}
+
+func TestFailoverAtEveryPace(t *testing.T) {
+	for _, tt := range []struct {
+		capacity float64
+		interval time.Duration
+		alone    int // seconds until the last router has replaced another
+	}{
+		{1, 4 * time.Second, 30},
+		{2, 2 * time.Second, 15},
+		{4, time.Second, 10},
+	} {
+		t.Run(tt.interval.String(), func(t *testing.T) {
+			s := newSim(t)
+			s.capacity = tt.capacity
+			for _, id := range []string{"a", "b", "c"} {
+				s.start(id)
+			}
+			s.run(3 * time.Minute)
+			s.wantLeaders(home)
+			if got := s.routers["a"].pace.interval; got != tt.interval {
+				t.Errorf("interval = %s, want %s", got, tt.interval)
+			}
+			clear(s.unserved)
+			before := maps.Clone(s.leases)
+			s.run(10 * time.Minute)
+			if !maps.Equal(before, s.leases) {
+				t.Errorf("leases changed from %v to %v without a reason", before, s.leases)
+			}
+			s.wantUnserved(nil)
+
+			s.routers["b"].leaving = true
+			s.run(20 * time.Second)
+			if s.routers["b"].running {
+				t.Error("b did not finish handing over")
+			}
+			s.wantUnserved(map[string]int{"rtb-b": 4})
+			s.start("b")
+			s.run(3 * time.Minute)
+			s.wantLeaders(home)
+			s.wantUnserved(map[string]int{"rtb-b": 4})
+
+			s.routers["b"].crash() // the others agree on that by pings
+			s.run(time.Minute)
+			s.wantUnserved(map[string]int{"rtb-b": 12})
+			s.routers["c"].crash() // now only the missing heartbeat tells
+			s.run(time.Minute)
+			s.wantLeaders(map[string]string{"rtb-a": "a", "rtb-b": "a", "rtb-c": "a"})
+			s.wantUnserved(map[string]int{"rtb-b": tt.alone, "rtb-c": tt.alone})
+		})
+	}
+}
+
+func TestRoutersOfDifferentPaceTolerateEachOther(t *testing.T) {
+	s := newSim(t)
+	for i, id := range []string{"a", "b", "c"} {
+		s.start(id).pace.capacity = []float64{4, 1, 2}[i]
+	}
+	s.run(3 * time.Minute)
+	s.wantLeaders(home)
+	before := maps.Clone(s.leases)
+	clear(s.unserved)
+	s.run(10 * time.Minute)
+	if !maps.Equal(before, s.leases) {
+		t.Errorf("leases changed from %v to %v", before, s.leases)
+	}
+	s.wantUnserved(nil)
 }

@@ -14,6 +14,8 @@ type Member struct {
 	// Beat is different in every heartbeat. Others judge by their own clock how
 	// long ago it last changed, so clocks needn't agree.
 	Beat int64
+	// Interval is how long to expect between heartbeats, or zero if unknown.
+	Interval time.Duration
 	// Healthy is whether the router can go on leading.
 	Healthy bool
 	// Ready is whether it can also take the lead. It must be certain of its

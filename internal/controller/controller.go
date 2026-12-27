@@ -25,6 +25,11 @@ const (
 	approvalTimeout = 10 * time.Second
 
 	handoverTimeout = 20 * time.Second
+
+	// capacityInterval is how often to look whether the store's capacity has
+	// been changed.
+	capacityInterval = time.Minute
+	capacityTimeout  = 10 * time.Second
 )
 
 // Network is the part of a cloud provider's network the controller needs.
@@ -62,6 +67,9 @@ type Store interface {
 	// SetLease stores l if the current lease's term is l.Term-1, and reports
 	// whether it was. A route table without a lease has term 0.
 	SetLease(ctx context.Context, l cluster.Lease) (bool, error)
+	// Capacity returns how many Heartbeats and Loads per second the store can
+	// take from all routers together, or 0 if there is no limit.
+	Capacity(context.Context) (float64, error)
 }
 
 // Config is what a Controller works on. All but Node must be the same on all
@@ -142,6 +150,8 @@ func New(cfg Config, network Network, tn Tailnet, store Store, log *slog.Logger)
 // it returns. Otherwise everything stays as it is, for the next start.
 func (c *Controller) Run(ctx context.Context, changed chan struct{}, handover func() bool) {
 	go c.reach.Run(ctx, changed)
+	capacity := make(chan capacityResult)
+	go c.watchCapacity(ctx, capacity)
 	for ctx.Err() == nil {
 		c.tick(ctx, time.Now())
 		select {
@@ -149,11 +159,56 @@ func (c *Controller) Run(ctx context.Context, changed chan struct{}, handover fu
 		case <-changed:
 		case r := <-c.routes.done:
 			c.finishSync(r, time.Now())
+		case r := <-capacity:
+			c.updateCapacity(r)
 		case <-time.After(c.pace.wait(c.reach.Lost(), time.Now())):
 		}
 	}
 	if handover() {
 		c.handOver(context.WithoutCancel(ctx), changed)
+	}
+}
+
+type capacityResult struct {
+	capacity float64
+	err      error
+}
+
+// watchCapacity reads the store's capacity regularly until ctx is done.
+func (c *Controller) watchCapacity(ctx context.Context, results chan<- capacityResult) {
+	tick := time.NewTicker(capacityInterval)
+	defer tick.Stop()
+	for {
+		callCtx, cancel := context.WithTimeout(ctx, capacityTimeout)
+		capacity, err := c.store.Capacity(callCtx)
+		cancel()
+		select {
+		case <-ctx.Done():
+			return
+		case results <- capacityResult{capacity, err}:
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+func (c *Controller) updateCapacity(r capacityResult) {
+	c.changes.log("capacity", r.err, "reading the store's capacity failed, keeping the pace as it is", "reading the store's capacity works")
+	if r.err == nil {
+		c.pace.capacity = r.capacity
+	}
+}
+
+// adaptPace chooses how often to check in from now on.
+func (c *Controller) adaptPace(routers int) {
+	before := c.pace.interval
+	err := c.pace.adapt(routers)
+	c.changes.log("pace", err, "the store's capacity is too small, which may delay taking over", "the store's capacity is sufficient")
+	if c.pace.interval != before {
+		c.log.Info("heartbeat interval changed", "interval", c.pace.interval, "previous", before, "routers", routers)
 	}
 }
 
@@ -250,13 +305,14 @@ func (c *Controller) tailnetState(ctx context.Context) (st tailnet.Status, adver
 func (c *Controller) heartbeat(s snapshot, online bool) cluster.Member {
 	ready := c.readiness.update(online, s.status.Current, s.now)
 	me := cluster.Member{
-		ID:      c.cfg.Node.ID,
-		Zone:    c.cfg.Node.Zone,
-		Addr:    s.status.Addr,
-		Beat:    s.now.UnixNano(),
-		Healthy: online && !c.readiness.fenced && !c.leaving,
-		Ready:   ready && !c.leaving,
-		Leaving: c.leaving,
+		ID:       c.cfg.Node.ID,
+		Zone:     c.cfg.Node.Zone,
+		Addr:     s.status.Addr,
+		Beat:     s.now.UnixNano(),
+		Interval: c.pace.interval,
+		Healthy:  online && !c.readiness.fenced && !c.leaving,
+		Ready:    ready && !c.leaving,
+		Leaving:  c.leaving,
 	}
 	if online {
 		me.Unreachable = c.reach.Lost()

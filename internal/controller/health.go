@@ -82,7 +82,13 @@ func (h *heartbeats) alive(members []cluster.Member, self string, interval time.
 		if m.ID == self {
 			continue
 		}
-		limit := deadAfter(interval)
+		// Routers may differ in their pace for a while. Neither one that sends
+		// less often than we look, nor one that sends more often, is dead.
+		theirs := m.Interval
+		if theirs == 0 {
+			theirs = defaultInterval // it runs a version that doesn't say
+		}
+		limit := deadAfter(max(theirs, interval))
 		// If we haven't looked for a while, old heartbeats are our fault.
 		blind := sinceLook > limit/2
 		if last, ok := h.seen[m.ID]; blind || !ok || last.value != m.Beat {

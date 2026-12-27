@@ -22,7 +22,7 @@ func TestAttributeNames(t *testing.T) {
 		record any
 		want   []string
 	}{
-		{memberRecord{}, []string{"addr", "az", "beat", "healthy", "leaving", "ready", "serving", "unfit", "unreachable"}},
+		{memberRecord{}, []string{"addr", "az", "beat", "healthy", "interval", "leaving", "ready", "serving", "unfit", "unreachable"}},
 		{leaseRecord{}, []string{"expires", "leader", "secondary", "term"}},
 	} {
 		item, err := attributevalue.MarshalMap(tt.record)
@@ -111,5 +111,28 @@ func TestStore(t *testing.T) {
 	}
 	if members, _, _ := s.Load(ctx); len(members) != 0 {
 		t.Errorf("members after leaving = %+v", members)
+	}
+}
+
+func TestCapacity(t *testing.T) {
+	client := dynamodb.NewFromConfig(awstest.Config(t))
+	ctx := t.Context()
+	awstest.Must(client.CreateTable(ctx, &dynamodb.CreateTableInput{
+		TableName: aws.String("capacity"), BillingMode: types.BillingModeProvisioned,
+		ProvisionedThroughput: &types.ProvisionedThroughput{ReadCapacityUnits: aws.Int64(5), WriteCapacityUnits: aws.Int64(2)},
+		KeySchema:             []types.KeySchemaElement{{AttributeName: aws.String("id"), KeyType: types.KeyTypeHash}},
+		AttributeDefinitions:  []types.AttributeDefinition{{AttributeName: aws.String("id"), AttributeType: types.ScalarAttributeTypeS}},
+	}))(t)
+	s := New(client, "capacity", "x")
+	if got := awstest.Must(s.Capacity(ctx))(t); got != 2 {
+		t.Errorf("capacity = %v, want the smaller of reads and writes, 2", got)
+	}
+	s.loadUnits = 5
+	if got := awstest.Must(s.Capacity(ctx))(t); got != 1 {
+		t.Errorf("capacity = %v with Loads of 5 units, want 1", got)
+	}
+	awstest.Must(client.UpdateTable(ctx, &dynamodb.UpdateTableInput{TableName: aws.String("capacity"), BillingMode: types.BillingModePayPerRequest}))(t)
+	if got := awstest.Must(s.Capacity(ctx))(t); got != 0 {
+		t.Errorf("capacity on demand = %v, want 0", got)
 	}
 }

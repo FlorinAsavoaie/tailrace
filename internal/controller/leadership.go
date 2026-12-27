@@ -25,6 +25,7 @@ func (c *Controller) liveMembers(ctx context.Context, members []cluster.Member, 
 	ctx, cancel := context.WithTimeout(ctx, c.pace.callTimeout())
 	defer cancel()
 	others := c.heartbeats.alive(members, me.ID, c.pace.interval, now)
+	c.adaptPace(1 + len(others))
 	addrs := map[string]string{}
 	c.departing = map[string]bool{}
 	for _, m := range others {
