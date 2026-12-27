@@ -1,0 +1,276 @@
+// Package controller makes a group of subnet routers share the work of
+// connecting a cloud network's route tables to a tailnet.
+package controller
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"maps"
+	"net/netip"
+	"slices"
+	"time"
+
+	"github.com/FlorinAsavoaie/tailrace/internal/cloud"
+	"github.com/FlorinAsavoaie/tailrace/internal/cluster"
+	"github.com/FlorinAsavoaie/tailrace/internal/tailnet"
+)
+
+// Network is the part of a cloud provider's network the controller needs.
+type Network interface {
+	// RouteTables returns the route tables of this router's network that are
+	// used by subnets.
+	RouteTables(context.Context) ([]cloud.RouteTable, error)
+	// SetRoute makes the route to dest in a table lead to nextHop, creating it
+	// if the table, as returned by RouteTables, has none.
+	SetRoute(ctx context.Context, table cloud.RouteTable, dest netip.Prefix, nextHop string) error
+}
+
+// Tailnet is the part of tailscaled the controller needs.
+type Tailnet interface {
+	// Status fails if this node isn't connected to the control plane.
+	Status(context.Context) (tailnet.Status, error)
+	// PeerOffline reports whether the control plane considers the node with
+	// the given address offline.
+	PeerOffline(ctx context.Context, addr string) bool
+	AdvertisedRoutes(context.Context) ([]netip.Prefix, error)
+	Advertise(context.Context, []netip.Prefix) error
+}
+
+// Store is what the routers coordinate through. It must be strongly consistent.
+type Store interface {
+	Heartbeat(context.Context, cluster.Member) error
+	// Load returns all heartbeats, and the leases by route table.
+	Load(context.Context) ([]cluster.Member, map[string]cluster.Lease, error)
+	// SetLease stores l if the current lease's term is l.Term-1, and reports
+	// whether it was. A route table without a lease has term 0.
+	SetLease(ctx context.Context, l cluster.Lease) (bool, error)
+}
+
+// Config is what a Controller works on. All but Node must be the same on all
+// routers.
+type Config struct {
+	Node         cloud.Node
+	Destinations []netip.Prefix // the routes that lead to the tailnet
+}
+
+// Controller makes one router serve each route table: it advertises the table's
+// subnets to the tailnet and is the target of the table's routes to the tailnet,
+// so that traffic takes the same router both ways.
+//
+// The routers elect that router, the leader, through the Store. Only a table's
+// leader advertises its subnets, because Tailscale offers no say in which of
+// several advertising routers it uses. When leadership moves, the old leader
+// keeps advertising until the new one is ready. The table's routes follow once
+// Tailscale has actually switched to the leader.
+type Controller struct {
+	cfg     Config
+	tailnet Tailnet
+	store   Store
+	log     *slog.Logger
+	changes *changeLog
+
+	tables     map[string]cloud.RouteTable // as last read
+	tablesRead bool
+	routes     *routeSyncer
+	owned      map[string]bool // whose routes should point at us
+
+	pace       pacer
+	heartbeats *heartbeats
+
+	readiness readiness
+	leading   map[string]bool
+}
+
+// New returns a Controller that does nothing until Run is called.
+func New(cfg Config, network Network, tn Tailnet, store Store, log *slog.Logger) *Controller {
+	return &Controller{
+		cfg:        cfg,
+		tailnet:    tn,
+		store:      store,
+		log:        log,
+		changes:    newChangeLog(log),
+		tables:     map[string]cloud.RouteTable{},
+		routes:     newRouteSyncer(cfg, network, store, log),
+		owned:      map[string]bool{},
+		pace:       newPacer(),
+		heartbeats: newHeartbeats(),
+		leading:    map[string]bool{},
+	}
+}
+
+// Run works until ctx is done. A value on changed means that tailscaled
+// announced a change that may affect us. Everything then stays as it is, for the
+// next start.
+func (c *Controller) Run(ctx context.Context, changed <-chan struct{}) {
+	for ctx.Err() == nil {
+		c.tick(ctx, time.Now())
+		select {
+		case <-ctx.Done():
+		case <-changed:
+		case r := <-c.routes.done:
+			c.finishSync(r, time.Now())
+		case <-time.After(c.pace.interval):
+		}
+	}
+}
+
+// snapshot is what a tick bases its decisions on.
+type snapshot struct {
+	now        time.Time
+	status     tailnet.Status
+	advertised []netip.Prefix // by tailscaled, at the start of the tick
+	me         cluster.Member
+	live       []cluster.Member // that can lead, which may include me
+}
+
+func (s snapshot) advertises(t cloud.RouteTable) bool {
+	return len(t.Subnets) > 0 && tailnet.ContainsAll(s.advertised, t.Subnets)
+}
+
+func (c *Controller) tick(ctx context.Context, now time.Time) {
+	defer func() { c.routes.start(ctx, now, c.owned) }()
+
+	st, advertised, err := c.tailnetState(ctx)
+	online := err == nil
+	c.changes.log("tailscale", err, "tailscale is not usable", "tailscale is connected")
+	s := snapshot{now: now, status: st, advertised: advertised}
+	s.me = c.heartbeat(s, online)
+
+	members, leases, err := c.exchange(ctx, s.me)
+	c.changes.log("store", err, "coordination failed, keeping everything as it is", "coordination works")
+	if err != nil {
+		return
+	}
+	s.live = c.liveMembers(ctx, members, s.me, now)
+	services := c.lead(ctx, s, leases)
+
+	if !online {
+		clear(c.owned)
+		return
+	}
+	c.advertise(ctx, services, advertised)
+	c.updateOwned(st)
+}
+
+func (c *Controller) tailnetState(ctx context.Context) (st tailnet.Status, advertised []netip.Prefix, err error) {
+	ctx, cancel := context.WithTimeout(ctx, c.pace.callTimeout())
+	defer cancel()
+	if st, err = c.tailnet.Status(ctx); err != nil {
+		return tailnet.Status{}, nil, err
+	}
+	if advertised, err = c.tailnet.AdvertisedRoutes(ctx); err != nil {
+		return st, nil, err
+	}
+	return st, advertised, nil
+}
+
+// heartbeat returns what to tell the others about this router.
+func (c *Controller) heartbeat(s snapshot, online bool) cluster.Member {
+	ready := c.readiness.update(online, s.status.Current, s.now)
+	me := cluster.Member{
+		ID:      c.cfg.Node.ID,
+		Zone:    c.cfg.Node.Zone,
+		Addr:    s.status.Addr,
+		Beat:    s.now.UnixNano(),
+		Healthy: online,
+		Ready:   ready,
+	}
+	for _, id := range c.tableIDs() {
+		// Tailscale decides about all of a table's subnets at once, so if some are
+		// approved, there is no point in waiting for the others.
+		if t := c.tables[id]; s.advertises(t) && len(s.status.ApprovedOf(t.Subnets)) > 0 {
+			me.Serving = append(me.Serving, id)
+		}
+	}
+	return me
+}
+
+// exchange publishes our heartbeat and returns everybody's state.
+func (c *Controller) exchange(ctx context.Context, me cluster.Member) ([]cluster.Member, map[string]cluster.Lease, error) {
+	hbCtx, cancel := context.WithTimeout(ctx, c.pace.callTimeout())
+	defer cancel()
+	if err := c.store.Heartbeat(hbCtx, me); err != nil {
+		return nil, nil, err
+	}
+	loadCtx, cancel := context.WithTimeout(ctx, c.pace.callTimeout())
+	defer cancel()
+	return c.store.Load(loadCtx)
+}
+
+// advertise makes tailscaled advertise what the services need.
+func (c *Controller) advertise(ctx context.Context, services map[string]bool, have []netip.Prefix) {
+	if !c.tablesRead {
+		return // don't withdraw what we just haven't read yet
+	}
+	var want []netip.Prefix
+	for id, advertise := range services {
+		if advertise {
+			want = append(want, c.tables[id].Subnets...)
+		}
+	}
+	for _, p := range have {
+		if p.Bits() == 0 {
+			want = append(want, p) // being an exit node is not ours to change
+		}
+	}
+	slices.SortFunc(want, netip.Prefix.Compare)
+	want = slices.Compact(want)
+	have = slices.SortedFunc(slices.Values(have), netip.Prefix.Compare)
+	if slices.Equal(want, have) {
+		c.changes.log("advertise", nil, "", "")
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.pace.callTimeout())
+	defer cancel()
+	err := c.tailnet.Advertise(ctx, want)
+	c.changes.log("advertise", err, "advertising routes failed", "advertising routes works again")
+	if err == nil {
+		c.log.Info("advertised routes changed", "routes", want, "previous", have)
+	}
+}
+
+// updateOwned decides which tables' routes should point at us: those we lead,
+// once Tailscale sends us the traffic for their subnets.
+func (c *Controller) updateOwned(st tailnet.Status) {
+	for id, t := range c.tables {
+		owned := c.leading[id] && st.PrimaryFor(t.Subnets)
+		if owned && !c.owned[id] {
+			c.log.Info("became the primary router", "table", id, "subnets", t.Subnets)
+			c.routes.soon()
+		}
+		c.owned[id] = owned
+	}
+}
+
+// tableIDs returns the IDs of the tables to serve in an order that is the same on
+// all routers.
+func (c *Controller) tableIDs() []string { return slices.Sorted(maps.Keys(c.tables)) }
+
+func (c *Controller) finishSync(r syncResult, now time.Time) {
+	if r.read {
+		c.changes.log("conflicts", errors.Join(r.conflicts...), "leaving these route tables alone", "no route tables with conflicts any more")
+		var nothing error
+		if len(r.tables) == 0 {
+			nothing = errors.New("no route table has subnets that may be advertised")
+		}
+		c.changes.log("nothing", nothing, "there is nothing to serve", "there are route tables to serve")
+		tables := map[string]cloud.RouteTable{}
+		for _, t := range r.tables {
+			if old, ok := c.tables[t.ID]; !ok || !slices.Equal(old.Subnets, t.Subnets) || old.Zone != t.Zone {
+				c.log.Info("read route table", "table", t.ID, "subnets", t.Subnets, "zone", t.Zone)
+			}
+			tables[t.ID] = t
+		}
+		for id := range c.tables {
+			if _, ok := tables[id]; !ok {
+				c.log.Info("not serving route table any more", "table", id)
+				delete(c.owned, id)
+				delete(c.leading, id)
+			}
+		}
+		c.tables = tables
+		c.tablesRead = true
+	}
+	c.routes.finish(r, now)
+}

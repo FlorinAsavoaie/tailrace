@@ -1,0 +1,398 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"maps"
+	"math"
+	"net/netip"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/FlorinAsavoaie/tailrace/internal/cloud"
+	"github.com/FlorinAsavoaie/tailrace/internal/cluster"
+	"github.com/FlorinAsavoaie/tailrace/internal/tailnet"
+)
+
+// The simulation runs several routers against a model of Tailscale's control
+// plane, the store and a cloud network, one second at a time.
+type sim struct {
+	t       *testing.T
+	now     time.Time
+	routers map[string]*router
+	members map[string]cluster.Member
+	leases  map[string]cluster.Lease
+	storeOK bool
+	tables  map[string]*cloud.RouteTable
+	// unserved counts the seconds in which a table's traffic went nowhere.
+	unserved map[string]int
+}
+
+// As measured with the real thing: the control plane takes this long to notice
+// that a router is gone (it varies), and tailscaled that the control plane is.
+const (
+	controlNotices   = 70 * time.Second
+	tailscaleNotices = 120 * time.Second
+)
+
+type router struct {
+	*Controller
+	sim         *sim
+	id          string
+	running     bool      // the daemon
+	up          bool      // tailscaled
+	connected   bool      // tailscaled to the control plane
+	since       time.Time // when connected last changed
+	joined      time.Time // when it last connected
+	reconnected bool
+
+	advertised []netip.Prefix // tailscaled's preference
+	announced  []netip.Prefix // what the control plane knows of it
+	view       tailnet.Status
+}
+
+func newSim(t *testing.T) *sim {
+	s := &sim{
+		t: t, now: time.Unix(1e9, 0), storeOK: true,
+		routers: map[string]*router{}, members: map[string]cluster.Member{}, leases: map[string]cluster.Lease{},
+		tables: map[string]*cloud.RouteTable{}, unserved: map[string]int{},
+	}
+	for i, az := range []string{"a", "b", "c"} {
+		s.tables["rtb-"+az] = &cloud.RouteTable{
+			ID: "rtb-" + az, Zone: az,
+			Subnets: []netip.Prefix{netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, byte(i), 0}), 24)},
+			Routes: []cloud.Route{
+				{Dest: netip.MustParsePrefix("10.0.0.0/16"), Local: true},
+				{Dest: netip.MustParsePrefix("192.168.0.0/16")}, // some peering connection
+			},
+		}
+	}
+	return s
+}
+
+// start boots a router. The first letter of its ID is its zone.
+func (s *sim) start(az string) *router {
+	r := s.routers[az]
+	if r == nil {
+		r = &router{sim: s, id: az}
+		s.routers[az] = r
+	}
+	r.up, r.connected, r.since, r.joined, r.reconnected = true, true, s.now, s.now, true
+	r.startDaemon()
+	return r
+}
+
+func (r *router) startDaemon() {
+	r.view.Current = false
+	cfg := Config{
+		Node:         cloud.Node{ID: r.id, Zone: r.id[:1], NextHop: "eni-" + r.id},
+		Destinations: []netip.Prefix{tailnet.IPv4Range()},
+	}
+	r.Controller = New(cfg, r.sim, r, r, slog.New(slog.NewTextHandler(r, nil)))
+	r.routes.background = func(f func()) { f() }
+	r.running = true
+}
+
+func (r *router) Write(b []byte) (int, error) {
+	r.sim.t.Logf("%4ds %s: %s", r.sim.now.Unix()-1e9, r.id, b[len("time=2001-09-09T03:46:40.000+02:00 "):len(b)-1])
+	return len(b), nil
+}
+
+// controlOnline is whether the control plane believes that r is connected.
+func (r *router) controlOnline() bool {
+	return r.connected || !r.since.IsZero() && r.sim.now.Sub(r.since) < controlNotices
+}
+
+func (s *sim) primary(p netip.Prefix) *router {
+	var best *router
+	for _, r := range s.routers {
+		if r.controlOnline() && slices.Contains(r.announced, p) && (best == nil || r.joined.Before(best.joined) || r.joined.Equal(best.joined) && r.id < best.id) {
+			best = r
+		}
+	}
+	return best
+}
+
+// sync lets the control plane talk to all connected routers.
+func (s *sim) sync() {
+	for _, r := range s.routers {
+		if r.connected {
+			r.announced = r.advertised
+		}
+	}
+	for _, r := range s.routers {
+		if !r.connected {
+			continue
+		}
+		view := tailnet.Status{Addr: r.id}
+		for _, p := range r.announced {
+			view.Approved = append(view.Approved, p)
+			if s.primary(p) == r {
+				view.Primary = append(view.Primary, p)
+			}
+		}
+		// The daemon only hears of changes, and of the state on connecting.
+		view.Current = r.view.Current || r.reconnected ||
+			!slices.Equal(view.Primary, r.view.Primary) || !slices.Equal(view.Approved, r.view.Approved)
+		r.view, r.reconnected = view, false
+	}
+}
+
+func (s *sim) run(d time.Duration) {
+	for end := s.now.Add(d); s.now.Before(end); s.now = s.now.Add(time.Second) {
+		s.sync()
+		for i, id := range slices.Sorted(maps.Keys(s.routers)) {
+			r := s.routers[id]
+			if !r.running || (s.now.Unix()+int64(i))%int64(math.Ceil(r.pace.interval.Seconds())) != 0 {
+				continue
+			}
+			r.tick(s.t.Context(), s.now.Add(time.Duration(i)*time.Millisecond))
+			select {
+			case res := <-r.routes.done:
+				r.finishSync(res, s.now)
+			default:
+			}
+		}
+		s.sync()
+		for id, t := range s.tables {
+			p := s.primary(t.Subnets[0])
+			i := slices.IndexFunc(t.Routes, func(r cloud.Route) bool { return r.Dest == tailnet.IPv4Range() })
+			if p == nil || !p.connected || i < 0 || t.Routes[i].NextHop != "eni-"+p.id {
+				s.unserved[id]++
+			}
+		}
+	}
+}
+
+func (s *sim) wantLeaders(want map[string]string) {
+	s.t.Helper()
+	for table, leader := range want {
+		if got := s.leases[table].Leader; got != leader {
+			s.t.Errorf("%s is led by %q, want %q", table, got, leader)
+		}
+	}
+}
+
+// wantUnserved checks that no table was unserved for longer than allowed since
+// the last call. Tables not mentioned must not have been unserved at all.
+func (s *sim) wantUnserved(allowed map[string]int) {
+	s.t.Helper()
+	for table, n := range s.unserved {
+		if n > allowed[table] {
+			s.t.Errorf("%s was unserved for %ds, want at most %ds", table, n, allowed[table])
+		}
+	}
+	clear(s.unserved)
+}
+
+var home = map[string]string{"rtb-a": "a", "rtb-b": "b", "rtb-c": "c"}
+
+func started(t *testing.T) *sim {
+	s := newSim(t)
+	for _, az := range []string{"a", "b", "c"} {
+		s.start(az)
+	}
+	s.run(3 * time.Minute)
+	s.wantLeaders(home)
+	clear(s.unserved)
+	return s
+}
+
+// Tailscale.
+
+func (r *router) Status(context.Context) (tailnet.Status, error) {
+	if !r.up || !r.connected && r.sim.now.Sub(r.since) >= tailscaleNotices {
+		r.view.Current = false
+		return tailnet.Status{}, errors.New("not connected")
+	}
+	return r.view, nil
+}
+func (r *router) PeerOffline(_ context.Context, addr string) bool {
+	return r.connected && !r.sim.routers[addr].controlOnline()
+}
+func (r *router) AdvertisedRoutes(context.Context) ([]netip.Prefix, error) { return r.advertised, nil }
+func (r *router) Advertise(_ context.Context, routes []netip.Prefix) error {
+	r.advertised = slices.Clone(routes)
+	return nil
+}
+
+// Store.
+
+func (r *router) Heartbeat(_ context.Context, m cluster.Member) error {
+	if !r.sim.storeOK {
+		return errors.New("store is down")
+	}
+	r.sim.members[m.ID] = m
+	return nil
+}
+func (r *router) Load(context.Context) ([]cluster.Member, map[string]cluster.Lease, error) {
+	if !r.sim.storeOK {
+		return nil, nil, errors.New("store is down")
+	}
+	return slices.Collect(maps.Values(r.sim.members)), maps.Clone(r.sim.leases), nil
+}
+func (r *router) SetLease(_ context.Context, l cluster.Lease) (bool, error) {
+	if r.sim.leases[l.Table].Term != l.Term-1 {
+		return false, nil
+	}
+	r.sim.leases[l.Table] = l
+	return true, nil
+}
+
+// Network.
+
+func (s *sim) RouteTables(context.Context) ([]cloud.RouteTable, error) {
+	var out []cloud.RouteTable
+	for _, t := range s.tables {
+		c := *t
+		c.Routes = slices.Clone(t.Routes)
+		out = append(out, c)
+	}
+	return out, nil
+}
+func (s *sim) SetRoute(_ context.Context, table cloud.RouteTable, dest netip.Prefix, nextHop string) error {
+	t := s.tables[table.ID]
+	for i := range t.Routes {
+		if t.Routes[i].Dest == dest {
+			t.Routes[i].NextHop = nextHop
+			return nil
+		}
+	}
+	t.Routes = append(t.Routes, cloud.Route{Dest: dest, NextHop: nextHop})
+	return nil
+}
+
+func TestEachServesItsZone(t *testing.T) {
+	s := started(t)
+	for _, az := range []string{"a", "b", "c"} {
+		if want := s.tables["rtb-"+az].Subnets; !slices.Equal(s.routers[az].advertised, want) {
+			t.Errorf("%s advertises %v, want only %v", az, s.routers[az].advertised, want)
+		}
+	}
+	terms := maps.Clone(s.leases)
+	s.run(10 * time.Minute)
+	if !maps.Equal(terms, s.leases) {
+		t.Error("leases changed without a reason")
+	}
+	s.wantUnserved(nil)
+}
+
+func TestFirstRouterServesAllUntilOthersJoin(t *testing.T) {
+	s := newSim(t)
+	s.start("b")
+	s.run(time.Minute)
+	s.wantLeaders(map[string]string{"rtb-a": "b", "rtb-b": "b", "rtb-c": "b"})
+	clear(s.unserved)
+	s.start("a")
+	s.start("c")
+	s.run(2 * time.Minute)
+	s.wantLeaders(home)
+	s.wantUnserved(map[string]int{"rtb-a": 2, "rtb-c": 2})
+}
+
+func TestStoreOutageChangesNothing(t *testing.T) {
+	s := started(t)
+	before := maps.Clone(s.leases)
+	s.storeOK = false
+	s.run(5 * time.Minute)
+	s.storeOK = true
+	s.run(5 * time.Minute)
+	if !maps.Equal(before, s.leases) {
+		t.Errorf("leases changed from %v to %v", before, s.leases)
+	}
+	s.wantUnserved(nil)
+}
+
+func TestDaemonRestartChangesNothing(t *testing.T) {
+	s := started(t)
+	before := maps.Clone(s.leases)
+	for _, r := range s.routers { // all at once, like a deployment
+		r.running = false
+	}
+	s.run(5 * time.Second)
+	for _, r := range s.routers {
+		r.startDaemon()
+	}
+	s.run(5 * time.Minute)
+	for table, l := range s.leases {
+		if l.Leader != before[table].Leader {
+			t.Errorf("%s moved from %s to %s", table, before[table].Leader, l.Leader)
+		}
+	}
+	s.wantUnserved(nil)
+}
+
+func TestExitNodeIsPreserved(t *testing.T) {
+	s := newSim(t)
+	all := netip.MustParsePrefix("0.0.0.0/0")
+	s.start("a").advertised = []netip.Prefix{all, netip.MustParsePrefix("172.31.0.0/16")}
+	s.run(time.Minute)
+	got := s.routers["a"].advertised
+	if !slices.Contains(got, all) || len(got) != 4 {
+		t.Errorf("advertises %v, want the exit route and three subnets", got)
+	}
+}
+
+func TestSubnetsInTailscalesRangesAreNotServed(t *testing.T) {
+	s := newSim(t)
+	table := s.tables["rtb-a"]
+	want := slices.Clone(table.Subnets)
+	table.Subnets = append(table.Subnets, netip.MustParsePrefix("100.64.1.0/24"), netip.MustParsePrefix("fd7a:115c:a1e0:1::/64"))
+	s.start("a")
+	s.start("b")
+	s.start("c")
+	s.run(3 * time.Minute)
+	s.wantLeaders(home)
+	if got := s.routers["a"].advertised; !slices.Equal(got, want) {
+		t.Errorf("a advertises %v, want %v", got, want)
+	}
+}
+
+func TestForeignRoutesAreLeftAlone(t *testing.T) {
+	for name, foreign := range map[string]cloud.Route{
+		"local":           {Dest: tailnet.IPv4Range(), Local: true},
+		"transit gateway": {Dest: tailnet.IPv4Range()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSim(t)
+			s.tables["rtb-a"].Routes = []cloud.Route{foreign}
+			a := s.start("a")
+			s.run(time.Minute)
+			if got := s.tables["rtb-a"].Routes[0]; got != foreign {
+				t.Errorf("route was replaced by %+v", got)
+			}
+			if tailnet.ContainsAll(a.advertised, s.tables["rtb-a"].Subnets) {
+				t.Error("a advertises subnets whose answers it won't get")
+			}
+			s.wantLeaders(map[string]string{"rtb-a": "", "rtb-b": "a", "rtb-c": "a"})
+		})
+	}
+}
+
+func TestDeadRouteIsReplaced(t *testing.T) {
+	s := newSim(t)
+	s.tables["rtb-a"].Routes = []cloud.Route{{Dest: tailnet.IPv4Range(), Dead: true}}
+	s.start("a")
+	s.run(time.Minute)
+	if got := s.tables["rtb-a"].Routes[0].NextHop; got != "eni-a" {
+		t.Errorf("next hop = %q, want eni-a", got)
+	}
+}
+
+func TestRouteTablesComeAndGo(t *testing.T) {
+	s := started(t)
+	c := s.tables["rtb-c"]
+	delete(s.tables, "rtb-c")
+	s.run(5 * time.Minute)
+	if got := s.routers["c"].advertised; len(got) != 0 {
+		t.Errorf("c advertises %v for a route table that is gone", got)
+	}
+	s.tables["rtb-c"] = c
+	s.run(5 * time.Minute)
+	s.wantLeaders(home)
+	clear(s.unserved)
+	s.run(time.Minute)
+	s.wantUnserved(nil)
+}

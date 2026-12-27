@@ -1,0 +1,99 @@
+package controller
+
+import (
+	"context"
+	"slices"
+	"time"
+
+	"github.com/FlorinAsavoaie/tailrace/internal/cloud"
+	"github.com/FlorinAsavoaie/tailrace/internal/cluster"
+)
+
+// liveMembers returns the routers that can lead.
+func (c *Controller) liveMembers(ctx context.Context, members []cluster.Member, me cluster.Member, now time.Time) []cluster.Member {
+	ctx, cancel := context.WithTimeout(ctx, c.pace.callTimeout())
+	defer cancel()
+	others := c.heartbeats.alive(members, me.ID, c.pace.interval, now)
+
+	var live []cluster.Member
+	for _, m := range others {
+		if !m.Healthy {
+			continue
+		}
+		// Tailscale may lose a router whose daemon is fine and hasn't noticed.
+		if me.Healthy && m.Addr != "" && c.tailnet.PeerOffline(ctx, m.Addr) {
+			continue
+		}
+		live = append(live, m)
+	}
+	if me.Healthy {
+		live = append(live, me)
+	}
+	return live
+}
+
+// lead takes and gives up leadership of tables, updating leases, and returns
+// whose subnets to advertise.
+func (c *Controller) lead(ctx context.Context, s snapshot, leases map[string]cluster.Lease) map[string]bool {
+	services := map[string]bool{}
+	for i, id := range c.tableIDs() {
+		t := c.tables[id]
+		lease := leases[id]
+		lease.Table = id
+		services[id] = c.elect(ctx, s, t, i, &lease)
+		leases[id] = lease
+		if leading := lease.Leader == s.me.ID; leading != c.leading[id] {
+			c.leading[id] = leading
+			c.log.Info("leader changed", "table", id, "leader", lease.Leader, "leading", leading)
+		}
+	}
+	return services
+}
+
+// elect decides about the leadership of the n-th table, updating lease if we
+// take it. It returns whether to advertise the table's subnets.
+func (c *Controller) elect(ctx context.Context, s snapshot, t cloud.RouteTable, n int, lease *cluster.Lease) bool {
+	me, advertising := s.me, s.advertises(t)
+	find := func(id string) (cluster.Member, bool) {
+		i := slices.IndexFunc(s.live, func(m cluster.Member) bool { return m.ID == id })
+		if i < 0 {
+			return cluster.Member{}, false
+		}
+		return s.live[i], true
+	}
+	leader, leaderLive := find(lease.Leader)
+
+	if lease.Leader == me.ID {
+		return true
+	}
+	ready := slices.DeleteFunc(slices.Clone(s.live), func(m cluster.Member) bool { return !m.Ready })
+	_, meLive := find(me.ID)
+	candidate := meLive && me.Ready &&
+		cluster.BestLeader(ready, t.Zone, *lease, n) == me.ID
+	if leaderLive {
+		// Only the table's own zone is reason enough to replace a live leader.
+		candidate = candidate && me.Zone == t.Zone && leader.Zone != t.Zone && c.readiness.settled(s.now)
+	}
+	if candidate {
+		// Become able to serve first. Leading without that helps nobody.
+		if slices.Contains(me.Serving, t.ID) {
+			next := cluster.Lease{Table: t.ID, Leader: me.ID, Term: lease.Term + 1}
+			if c.setLease(ctx, next) {
+				*lease = next
+			}
+		}
+		return true
+	}
+	// Bridge the time until the leader is ready.
+	return advertising && !(leaderLive && slices.Contains(leader.Serving, t.ID))
+}
+
+func (c *Controller) setLease(ctx context.Context, l cluster.Lease) bool {
+	ctx, cancel := context.WithTimeout(ctx, c.pace.callTimeout())
+	defer cancel()
+	ok, err := c.store.SetLease(ctx, l)
+	if err != nil {
+		c.log.Error("updating lease failed", "table", l.Table, "err", err)
+	}
+	return ok
+}
