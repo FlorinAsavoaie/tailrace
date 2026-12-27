@@ -289,6 +289,40 @@ func TestEachServesItsZone(t *testing.T) {
 	s.wantUnserved(nil)
 }
 
+func TestLeasesAreRenewed(t *testing.T) {
+	s := started(t)
+	gone := s.leases["rtb-c"]
+	delete(s.tables, "rtb-c")
+	// As stored by a version that doesn't let leases expire.
+	old := s.leases["rtb-b"]
+	old.Expires = time.Time{}
+	s.leases["rtb-b"] = old
+	before := maps.Clone(s.leases)
+	s.run(5 * time.Second)
+	if l := s.leases["rtb-b"]; l.Expires.IsZero() {
+		t.Error("a lease without an expiry was not renewed")
+	}
+	for range 13 {
+		s.run(time.Hour)
+		for _, id := range []string{"rtb-a", "rtb-b"} {
+			if left := s.leases[id].Expires.Sub(s.now); left < leaseExpiry-leaseRenewal-time.Minute {
+				t.Errorf("the lease of %s expires in %v", id, left)
+			}
+		}
+	}
+	// Every 6 hours, and rtb-b once more in the beginning.
+	for id, want := range map[string]int64{"rtb-a": 2, "rtb-b": 3} {
+		if got := s.leases[id].Term - before[id].Term; got != want {
+			t.Errorf("the lease of %s was written %d times, want %d", id, got, want)
+		}
+	}
+	if s.leases["rtb-c"] != gone {
+		t.Error("the lease of a deleted route table was renewed")
+	}
+	s.wantLeaders(map[string]string{"rtb-a": "a", "rtb-b": "b"})
+	s.wantUnserved(nil)
+}
+
 func TestFirstRouterServesAllUntilOthersJoin(t *testing.T) {
 	s := newSim(t)
 	s.start("b")

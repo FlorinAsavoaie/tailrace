@@ -43,6 +43,8 @@ type leaseRecord struct {
 	Leader    string `dynamodbav:"leader"`
 	Secondary string `dynamodbav:"secondary"`
 	Term      int64  `dynamodbav:"term"`
+	// DynamoDB's time to live needs seconds since 1970.
+	Expires time.Time `dynamodbav:"expires,unixtime"`
 }
 
 // Store is the state of one cluster.

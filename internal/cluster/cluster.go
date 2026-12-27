@@ -4,6 +4,8 @@
 // Its subpackages store that state in particular databases.
 package cluster
 
+import "time"
+
 // Member is a router's heartbeat.
 type Member struct {
 	ID   string
@@ -29,4 +31,8 @@ type Lease struct {
 	Secondary string
 	// Term increases with every change.
 	Term int64
+	// Expires is when the store may delete the lease, or zero if it was stored
+	// by a version that doesn't say. The leader renews it long before. It plays
+	// no role in deciding who leads.
+	Expires time.Time
 }

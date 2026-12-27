@@ -9,6 +9,14 @@ import (
 	"github.com/FlorinAsavoaie/tailrace/internal/cluster"
 )
 
+const (
+	// leaseExpiry is when the store may delete the lease of a route table that
+	// nobody leads any more, such as one that no longer exists.
+	leaseExpiry = 24 * time.Hour
+	// leaseRenewal is how often a leader renews its leases.
+	leaseRenewal = 6 * time.Hour
+)
+
 // liveMembers returns the routers that can lead.
 func (c *Controller) liveMembers(ctx context.Context, members []cluster.Member, me cluster.Member, now time.Time) []cluster.Member {
 	ctx, cancel := context.WithTimeout(ctx, c.pace.callTimeout())
@@ -77,7 +85,7 @@ func (c *Controller) elect(ctx context.Context, s snapshot, t cloud.RouteTable, 
 	if candidate {
 		// Become able to serve first. Leading without that helps nobody.
 		if slices.Contains(me.Serving, t.ID) {
-			next := cluster.Lease{Table: t.ID, Leader: me.ID, Term: lease.Term + 1}
+			next := cluster.Lease{Table: t.ID, Leader: me.ID, Term: lease.Term + 1, Expires: s.now.Add(leaseExpiry)}
 			if c.setLease(ctx, next) {
 				*lease = next
 			}
@@ -88,12 +96,14 @@ func (c *Controller) elect(ctx context.Context, s snapshot, t cloud.RouteTable, 
 	return advertising && !(leaderLive && slices.Contains(leader.Serving, t.ID))
 }
 
-// appointSecondaries chooses a secondary for each table we lead.
+// appointSecondaries chooses a secondary for each table we lead, and renews the
+// leases.
 func (c *Controller) appointSecondaries(ctx context.Context, leases map[string]cluster.Lease, s snapshot) {
 	if !s.me.Healthy {
 		return
 	}
 	n := 0
+	renewed := false
 	for _, id := range c.tableIDs() {
 		lease := leases[id]
 		if lease.Leader != s.me.ID {
@@ -101,12 +111,18 @@ func (c *Controller) appointSecondaries(ctx context.Context, leases map[string]c
 		}
 		secondary := cluster.PickSecondary(s.live, s.me, c.tables[id].Zone, n)
 		n++
-		if secondary == lease.Secondary {
-			continue
+		appoint := secondary != lease.Secondary
+		if !appoint {
+			// One at a time, so that a slow store doesn't delay our heartbeat.
+			if renewed || lease.Expires.Sub(s.now) > leaseExpiry-leaseRenewal {
+				continue
+			}
+			renewed = true
 		}
 		lease.Secondary = secondary
 		lease.Term++
-		if c.setLease(ctx, lease) {
+		lease.Expires = s.now.Add(leaseExpiry)
+		if c.setLease(ctx, lease) && appoint {
 			c.log.Info("secondary appointed", "table", id, "secondary", secondary)
 		}
 	}
