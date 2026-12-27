@@ -83,7 +83,7 @@ router that is gone.
 - **IAM:** `ec2:DescribeRouteTables` and `ec2:DescribeSubnets` on `*`;
   `ec2:CreateRoute` and `ec2:ReplaceRoute` on the VPC's route tables, which the
   condition key `ec2:Vpc` can express;
-  `dynamodb:Query` and `PutItem` on the DynamoDB table.
+  `dynamodb:Query`, `PutItem` and `DeleteItem` on the DynamoDB table.
 - **Instance:** source/destination check disabled, IP forwarding enabled.
 - **DNS:** `tailscale set --accept-dns=false`. Otherwise the router's DNS goes
   through tailscaled, and the daemon can't reach AWS while that is down.
@@ -107,7 +107,8 @@ every non-default setting.
 
 ## Operation
 
-- **Restarting** the daemon changes nothing.
+- **Rebooting or terminating** a machine hands its route tables over first.
+  Restarting only the daemon changes nothing.
 - **Returning routers** take their own zone back after being healthy for 30
   seconds.
 - **Replace routers one at a time**, and wait for the new one to have joined before

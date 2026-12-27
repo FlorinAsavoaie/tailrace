@@ -34,6 +34,7 @@ type memberRecord struct {
 	Beat    int64    `dynamodbav:"beat"`
 	Healthy bool     `dynamodbav:"healthy"`
 	Ready   bool     `dynamodbav:"ready"`
+	Leaving bool     `dynamodbav:"leaving"`
 	Serving []string `dynamodbav:"serving"`
 }
 
@@ -86,6 +87,12 @@ func (s *Store) Heartbeat(ctx context.Context, m cluster.Member) error {
 		return err
 	}
 	_, err = s.client.PutItem(ctx, &dynamodb.PutItemInput{TableName: &s.table, Item: item})
+	return err
+}
+
+// Leave removes the heartbeat of the given member.
+func (s *Store) Leave(ctx context.Context, id string) error {
+	_, err := s.client.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: &s.table, Key: s.key(memberPrefix + id)})
 	return err
 }
 

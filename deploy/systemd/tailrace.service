@@ -10,6 +10,9 @@ EnvironmentFile=/etc/default/tailrace
 ExecStart=/usr/local/bin/tailrace
 Restart=always
 RestartSec=5
+# Time to hand over to other routers when the machine shuts down. Because of
+# After= above, tailscaled and the network are still up then.
+TimeoutStopSec=30
 
 # tailscaled only lets root change the advertised routes. Nothing else needs
 # privileges, so everything but the user ID is taken away.

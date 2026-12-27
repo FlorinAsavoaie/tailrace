@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/FlorinAsavoaie/tailrace/internal/config"
@@ -46,11 +48,20 @@ func run(ctx context.Context, args, environ []string, log *slog.Logger) error {
 
 	ts := tailscaled.New(cfg.Socket, log)
 	changed := make(chan struct{}, 1)
-	go ts.Watch(ctx, changed)
+	// Handing over still needs this after ctx is done.
+	go ts.Watch(context.WithoutCancel(ctx), changed)
 
 	controller.New(controller.Config{
 		Node:         p.node,
 		Destinations: cfg.Destinations,
-	}, p.network, ts, p.store, log).Run(ctx, changed)
+	}, p.network, ts, p.store, log).Run(ctx, changed, systemStopping)
 	return nil
+}
+
+// systemStopping reports whether the machine is shutting down, as opposed to
+// just this daemon being restarted.
+func systemStopping() bool {
+	// It exits with an error in every state but "running".
+	out, _ := exec.Command("systemctl", "is-system-running").Output()
+	return strings.TrimSpace(string(out)) == "stopping"
 }

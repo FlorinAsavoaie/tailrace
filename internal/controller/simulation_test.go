@@ -95,6 +95,12 @@ func (r *router) startDaemon() {
 	r.running = true
 }
 
+func (r *router) crash()  { r.running, r.up, r.connected, r.since = false, false, false, r.sim.now }
+func (r *router) cutOff() { r.connected, r.since = false, r.sim.now }
+func (r *router) heal() {
+	r.connected, r.since, r.joined, r.reconnected = true, r.sim.now, r.sim.now, true
+}
+
 func (r *router) Write(b []byte) (int, error) {
 	r.sim.t.Logf("%4ds %s: %s", r.sim.now.Unix()-1e9, r.id, b[len("time=2001-09-09T03:46:40.000+02:00 "):len(b)-1])
 	return len(b), nil
@@ -153,6 +159,10 @@ func (s *sim) run(d time.Duration) {
 			case res := <-r.routes.done:
 				r.finishSync(res, s.now)
 			default:
+			}
+			if r.leaving && r.left {
+				delete(s.members, r.id)
+				r.crash()
 			}
 		}
 		s.sync()
@@ -227,6 +237,7 @@ func (r *router) Heartbeat(_ context.Context, m cluster.Member) error {
 	r.sim.members[m.ID] = m
 	return nil
 }
+func (r *router) Leave(context.Context, string) error { return nil }
 func (r *router) Load(context.Context) ([]cluster.Member, map[string]cluster.Lease, error) {
 	if !r.sim.storeOK {
 		return nil, nil, errors.New("store is down")
@@ -334,6 +345,26 @@ func TestFirstRouterServesAllUntilOthersJoin(t *testing.T) {
 	s.run(2 * time.Minute)
 	s.wantLeaders(home)
 	s.wantUnserved(map[string]int{"rtb-a": 2, "rtb-c": 2})
+}
+
+func TestShutdownHandsOver(t *testing.T) {
+	s := started(t)
+	a := s.routers["a"]
+	secondary := s.leases["rtb-a"].Secondary
+	a.leaving = true
+	s.run(20 * time.Second)
+	if a.running {
+		t.Error("a did not finish handing over")
+	}
+	s.wantLeaders(map[string]string{"rtb-a": secondary, "rtb-b": "b", "rtb-c": "c"})
+	s.wantUnserved(map[string]int{"rtb-a": 2})
+	s.run(5 * time.Minute)
+	s.wantUnserved(nil)
+
+	s.start("a")
+	s.run(5 * time.Minute)
+	s.wantLeaders(home)
+	s.wantUnserved(map[string]int{"rtb-a": 2})
 }
 
 func TestStoreOutageChangesNothing(t *testing.T) {

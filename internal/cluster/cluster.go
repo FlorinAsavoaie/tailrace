@@ -19,6 +19,8 @@ type Member struct {
 	// Ready is whether it can also take the lead. It must be certain of its
 	// state for that.
 	Ready bool
+	// Leaving is whether it is handing over because its machine shuts down.
+	Leaving bool
 	// Serving are the route tables whose subnets it advertises with approval.
 	Serving []string
 }

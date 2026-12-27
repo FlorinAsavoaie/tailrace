@@ -16,6 +16,10 @@ import (
 	"github.com/FlorinAsavoaie/tailrace/internal/tailnet"
 )
 
+const (
+	handoverTimeout = 20 * time.Second
+)
+
 // Network is the part of a cloud provider's network the controller needs.
 type Network interface {
 	// RouteTables returns the route tables of this router's network that are
@@ -40,6 +44,7 @@ type Tailnet interface {
 // Store is what the routers coordinate through. It must be strongly consistent.
 type Store interface {
 	Heartbeat(context.Context, cluster.Member) error
+	Leave(ctx context.Context, id string) error
 	// Load returns all heartbeats, and the leases by route table.
 	Load(context.Context) ([]cluster.Member, map[string]cluster.Lease, error)
 	// SetLease stores l if the current lease's term is l.Term-1, and reports
@@ -80,6 +85,8 @@ type Controller struct {
 
 	readiness readiness
 	leading   map[string]bool
+	leaving   bool
+	left      bool
 }
 
 // New returns a Controller that does nothing until Run is called.
@@ -100,9 +107,11 @@ func New(cfg Config, network Network, tn Tailnet, store Store, log *slog.Logger)
 }
 
 // Run works until ctx is done. A value on changed means that tailscaled
-// announced a change that may affect us. Everything then stays as it is, for the
-// next start.
-func (c *Controller) Run(ctx context.Context, changed <-chan struct{}) {
+// announced a change that may affect us.
+//
+// If handover then returns true, Run hands everything to other routers before
+// it returns. Otherwise everything stays as it is, for the next start.
+func (c *Controller) Run(ctx context.Context, changed chan struct{}, handover func() bool) {
 	for ctx.Err() == nil {
 		c.tick(ctx, time.Now())
 		select {
@@ -112,6 +121,38 @@ func (c *Controller) Run(ctx context.Context, changed <-chan struct{}) {
 			c.finishSync(r, time.Now())
 		case <-time.After(c.pace.interval):
 		}
+	}
+	if handover() {
+		c.handOver(context.WithoutCancel(ctx), changed)
+	}
+}
+
+// handOver works until other routers have taken over, or it takes too long.
+func (c *Controller) handOver(ctx context.Context, changed <-chan struct{}) {
+	c.log.Info("handing over to other routers")
+	c.leaving = true
+	tickCtx, cancel := context.WithTimeout(ctx, handoverTimeout)
+	defer cancel()
+	for tickCtx.Err() == nil {
+		c.tick(tickCtx, time.Now())
+		if c.left {
+			c.log.Info("handed over")
+			break
+		}
+		select {
+		case <-tickCtx.Done():
+			c.log.Warn("handing over took too long")
+		case <-changed:
+		case r := <-c.routes.done:
+			c.finishSync(r, time.Now())
+		case <-time.After(c.pace.hurried()):
+		}
+	}
+
+	ctx, cancel = context.WithTimeout(ctx, c.pace.callTimeout())
+	defer cancel()
+	if err := c.store.Leave(ctx, c.cfg.Node.ID); err != nil {
+		c.log.Warn("removing heartbeat failed", "err", err)
 	}
 }
 
@@ -152,6 +193,9 @@ func (c *Controller) tick(ctx context.Context, now time.Time) {
 	}
 	c.advertise(ctx, services, advertised)
 	c.updateOwned(st)
+	if c.leaving {
+		c.left = c.handedOver(s, services)
+	}
 }
 
 func (c *Controller) tailnetState(ctx context.Context) (st tailnet.Status, advertised []netip.Prefix, err error) {
@@ -174,8 +218,9 @@ func (c *Controller) heartbeat(s snapshot, online bool) cluster.Member {
 		Zone:    c.cfg.Node.Zone,
 		Addr:    s.status.Addr,
 		Beat:    s.now.UnixNano(),
-		Healthy: online,
-		Ready:   ready,
+		Healthy: online && !c.leaving,
+		Ready:   ready && !c.leaving,
+		Leaving: c.leaving,
 	}
 	for _, id := range c.tableIDs() {
 		// Tailscale decides about all of a table's subnets at once, so if some are
@@ -242,6 +287,21 @@ func (c *Controller) updateOwned(st tailnet.Status) {
 		}
 		c.owned[id] = owned
 	}
+}
+
+// handedOver reports whether nobody needs us any more.
+func (c *Controller) handedOver(s snapshot, services map[string]bool) bool {
+	for id, t := range c.tables {
+		if !slices.ContainsFunc(s.live, func(m cluster.Member) bool { return m.ID != s.me.ID }) {
+			continue // there is nobody to hand it over to
+		}
+		// Stay until the control plane has confirmed that our routes are gone.
+		// Otherwise it may not have heard of it, and keep sending traffic here.
+		if services[id] || slices.ContainsFunc(t.Subnets, func(p netip.Prefix) bool { return slices.Contains(s.status.Approved, p) }) {
+			return false
+		}
+	}
+	return true
 }
 
 // tableIDs returns the IDs of the tables to serve in an order that is the same on

@@ -11,6 +11,9 @@ const (
 	// deadAfterBeats is how many heartbeats a router may miss.
 	deadAfterBeats = 5
 
+	// hurryFactor is how much more often to check in while handing over.
+	hurryFactor = 4
+
 	maxCallTimeout = 3 * time.Second
 )
 
@@ -20,6 +23,8 @@ type pacer struct {
 }
 
 func newPacer() pacer { return pacer{interval: defaultInterval} }
+
+func (p *pacer) hurried() time.Duration { return p.interval / hurryFactor }
 
 // callTimeout bounds each call made in a tick. A tick makes up to three before
 // the others hear from us, and must not take so long that they think we are

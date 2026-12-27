@@ -22,7 +22,7 @@ func TestAttributeNames(t *testing.T) {
 		record any
 		want   []string
 	}{
-		{memberRecord{}, []string{"addr", "az", "beat", "healthy", "ready", "serving"}},
+		{memberRecord{}, []string{"addr", "az", "beat", "healthy", "leaving", "ready", "serving"}},
 		{leaseRecord{}, []string{"expires", "leader", "secondary", "term"}},
 	} {
 		item, err := attributevalue.MarshalMap(tt.record)
@@ -105,5 +105,11 @@ func TestStore(t *testing.T) {
 	}
 	if want := (cluster.Lease{Table: "rtb-1", Leader: "i-1", Secondary: "i-2", Term: 2, Expires: expires}); len(leases) != 1 || leases["rtb-1"] != want {
 		t.Errorf("leases = %+v, want %+v", leases, want)
+	}
+	if err := s.Leave(ctx, "i-1"); err != nil {
+		t.Fatal(err)
+	}
+	if members, _, _ := s.Load(ctx); len(members) != 0 {
+		t.Errorf("members after leaving = %+v", members)
 	}
 }

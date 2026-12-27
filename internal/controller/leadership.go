@@ -71,7 +71,7 @@ func (c *Controller) elect(ctx context.Context, s snapshot, t cloud.RouteTable, 
 	}
 	leader, leaderLive := find(lease.Leader)
 
-	if lease.Leader == me.ID {
+	if lease.Leader == me.ID && (me.Healthy || !c.leaving) {
 		return true
 	}
 	ready := slices.DeleteFunc(slices.Clone(s.live), func(m cluster.Member) bool { return !m.Ready })
