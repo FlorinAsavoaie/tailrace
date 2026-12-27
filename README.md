@@ -28,7 +28,8 @@ write_files:
       TAILRACE_DYNAMODB_TABLE=tailscale-routers
 ```
 
-cloud-init writes files only on an instance's
+[test/stack.yaml](test/stack.yaml) has a complete cloud-config, which also
+installs Tailscale and the daemon. cloud-init writes files only on an instance's
 first boot, so replace the routers to change something.
 
 All names start with `TAILRACE_`. Lists are separated by commas.
@@ -111,6 +112,32 @@ their lists don't select subnets of the same route table.
 - **CloudFormation and Terraform:** don't declare the tailnet routes. The daemon
   creates and owns them. Terraform removes them from an `aws_route_table` with
   inline `route` blocks, so use separate `aws_route` resources there.
+
+[test/stack.yaml](test/stack.yaml) shows all of it, set up from cloud-init.
+
+## Joining the tailnet with an AWS role
+
+Routers can log in without an auth key, by proving their IAM role to Tailscale:
+
+1. Turn on outbound identity federation for the AWS account, once. CloudFormation
+   has no resource for it:
+   `aws iam enable-outbound-web-identity-federation`. It prints the issuer.
+2. In Tailscale, define a tag for the routers in `tagOwners` (`[]` will do), list
+   it in `autoApprovers`, and create an OpenID Connect trust credential with that
+   issuer, the role's ARN as the subject, the `auth_keys` scope and the tag.
+3. Allow the role `sts:GetWebIdentityToken` for the audience
+   `api.tailscale.com/<client ID>`.
+4. Log in with
+
+   ```sh
+   tailscale up '--client-id=<client ID>?ephemeral=true&preauthorized=true' \
+     --audience=api.tailscale.com/<client ID> --advertise-tags=tag:aws-router \
+     --snat-subnet-routes=false --accept-dns=false
+   ```
+
+Whoever can use the role can join the tailnet with that tag. The client ID isn't
+a secret. [test/stack.yaml](test/stack.yaml) does this in a systemd unit, so that
+a router with its Tailscale state in memory logs in again after a reboot.
 
 ## Installing
 
