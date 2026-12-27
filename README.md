@@ -41,6 +41,7 @@ All names start with `TAILRACE_`. Lists are separated by commas.
 | `EXCLUDE_CIDRS` | nothing | doesn't advertise what is in these ranges, even if included |
 | `DESTINATIONS` | `100.64.0.0/10` | what the network reaches through the tailnet; add `fd7a:115c:a1e0::/48` for IPv6 |
 | `CLUSTER` | `default` | separates groups sharing a DynamoDB table |
+| `LAUNCH_HOOK` | none | the lifecycle hook with which an Auto Scaling group waits for new routers, see [below](#operation) |
 | `PROVIDER` | `aws` | the cloud; there is only this one so far |
 | `SAME_ZONE_ONLY` | `false` | routers serve only route tables of their own zone, see [below](#operation); must be the same on all routers |
 | `DRY_RUN` | `false` | logs changes instead of making them, and takes no part in elections |
@@ -105,8 +106,13 @@ their lists don't select subnets of the same route table.
   `ec2:CreateRoute` and `ec2:ReplaceRoute` on the VPC's route tables, which the
   condition key `ec2:Vpc` can express. If you allow fewer, exclude the subnets of
   the others;
+  `ec2:ModifyNetworkInterfaceAttribute` on the routers' network interfaces, which
+  the condition key `ec2:Attribute` can limit to `SourceDestCheck`;
   `dynamodb:DescribeTable`, `Query`, `PutItem` and `DeleteItem` on the DynamoDB table.
-- **Instance:** source/destination check disabled, IP forwarding enabled.
+  With `LAUNCH_HOOK`, also `autoscaling:DescribeAutoScalingInstances` on `*` and
+  `autoscaling:CompleteLifecycleAction` on the Auto Scaling group.
+- **Instance:** IP forwarding enabled. The daemon turns off the source/destination
+  check itself, and takes no lead until that has worked.
 - **DNS:** `tailscale set --accept-dns=false`. Otherwise the router's DNS goes
   through tailscaled, and the daemon can't reach AWS while that is down.
 - **CloudFormation and Terraform:** don't declare the tailnet routes. The daemon
@@ -165,10 +171,13 @@ every non-default setting.
   Restarting only the daemon changes nothing.
 - **Returning routers** take their own zone back after being healthy for 30
   seconds.
-- **Replace routers one at a time**, and wait for the new one to have joined before
-  terminating the next. CloudFormation and Auto Scaling consider an instance ready
-  long before that unless told otherwise, with a `CreationPolicy` or a lifecycle
-  hook. Replacing all three at once took every zone down for 34 seconds.
+- **Replace routers one at a time**, and wait for the new one to be ready before
+  terminating the next. Replacing all three at once took every zone down for 34
+  seconds. An Auto Scaling group considers an instance ready long before that,
+  unless it has a lifecycle hook for `autoscaling:EC2_INSTANCE_LAUNCHING`. Name it
+  in `LAUNCH_HOOK`, and the daemon completes it when the router can take over from
+  others. Let the hook's default result be `ABANDON`, so that an instance that
+  never gets there is replaced. A hook for terminating isn't needed.
 - **Run at least three routers** if you can. With only two, it can take a minute
   until one notices that the other has lost Tailscale while its machine still
   runs.
@@ -212,6 +221,7 @@ up on a busy connection after about 19 seconds without an answer.
 |---|---|---|
 | Clean reboot | 0.8 s | none |
 | Takes its zone back | 0.8–1.0 s | none |
+| Replaced by its Auto Scaling group, with `LAUNCH_HOOK` | 0.7–1.2 s | none (30 busy ones per zone, no idle ones) |
 | `tailscale down` | 1.4 s | none |
 | Crash | 4.7–4.9 s | none |
 | Tailscale cut off, machine still running | 4.7 s | none |

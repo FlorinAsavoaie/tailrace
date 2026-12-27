@@ -109,6 +109,7 @@ type Controller struct {
 	tables     map[string]cloud.RouteTable // as last read
 	tablesRead bool
 	routes     *routeSyncer
+	hooks      *hookRunner
 	owned      map[string]bool // whose routes should point at us
 
 	pace       pacer
@@ -125,15 +126,17 @@ type Controller struct {
 }
 
 // New returns a Controller that does nothing until Run is called.
-func New(cfg Config, network Network, tn Tailnet, store Store, log *slog.Logger) *Controller {
+func New(cfg Config, network Network, tn Tailnet, store Store, hooks Hooks, log *slog.Logger) *Controller {
+	changes := newChangeLog(log)
 	return &Controller{
 		cfg:        cfg,
 		tailnet:    tn,
 		store:      store,
 		log:        log,
-		changes:    newChangeLog(log),
+		changes:    changes,
 		tables:     map[string]cloud.RouteTable{},
 		routes:     newRouteSyncer(cfg, network, store, log),
+		hooks:      newHookRunner(cfg, hooks, log, changes),
 		owned:      map[string]bool{},
 		pace:       newPacer(),
 		heartbeats: newHeartbeats(),
@@ -159,6 +162,8 @@ func (c *Controller) Run(ctx context.Context, changed chan struct{}, handover fu
 		case <-changed:
 		case r := <-c.routes.done:
 			c.finishSync(r, time.Now())
+		case r := <-c.hooks.done:
+			c.hooks.finish(r, time.Now())
 		case r := <-capacity:
 			c.updateCapacity(r)
 		case <-time.After(c.pace.wait(c.reach.Lost(), time.Now())):
@@ -261,7 +266,13 @@ type service struct {
 }
 
 func (c *Controller) tick(ctx context.Context, now time.Time) {
-	defer func() { c.routes.start(ctx, now, c.owned) }()
+	announced := false // whether the others know that we are ready
+	defer func() {
+		c.routes.start(ctx, now, c.owned)
+		if !c.leaving {
+			c.hooks.start(ctx, now, announced)
+		}
+	}()
 
 	st, advertised, err := c.tailnetState(ctx)
 	online := err == nil
@@ -274,6 +285,7 @@ func (c *Controller) tick(ctx context.Context, now time.Time) {
 	if err != nil {
 		return
 	}
+	announced = s.me.Ready && c.tablesRead
 	s.live = c.liveMembers(ctx, members, s.me, now)
 	services := c.lead(ctx, s, leases)
 	c.appointSecondaries(ctx, leases, s)
@@ -311,7 +323,7 @@ func (c *Controller) heartbeat(s snapshot, online bool) cluster.Member {
 		Beat:     s.now.UnixNano(),
 		Interval: c.pace.interval,
 		Healthy:  online && !c.readiness.fenced && !c.leaving,
-		Ready:    ready && !c.leaving,
+		Ready:    ready && c.hooks.prepared && !c.leaving,
 		Leaving:  c.leaving,
 	}
 	if online {

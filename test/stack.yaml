@@ -12,8 +12,9 @@ Parameters:
   TailscaleClientId:
     Type: String
     Description: >-
-      Client ID of a Tailscale federated identity that trusts RouterRole, with
-      the auth_keys scope and tag:elastic-router. It is not a secret.
+      Client ID of a Tailscale federated identity with the auth_keys scope and
+      tag:elastic-router. Its subject is RouterRole, whose name is generated, so
+      let it be arn:aws:iam::<account>:role/<stack name>/*. It is not a secret.
   CapacityUnits:
     Type: Number
     Default: 2
@@ -184,6 +185,7 @@ Resources:
   RouterRole:
     Type: AWS::IAM::Role
     Properties:
+      Path: !Sub "/${AWS::StackName}/"
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -208,6 +210,20 @@ Resources:
               - Effect: Allow
                 Action: [dynamodb:DescribeTable, dynamodb:Query, dynamodb:PutItem, dynamodb:DeleteItem]
                 Resource: !GetAtt Routers.Arn
+              # To turn off the source/destination check, and nothing else.
+              - Effect: Allow
+                Action: ec2:ModifyNetworkInterfaceAttribute
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*
+                Condition:
+                  ArnEquals: {"ec2:Vpc": !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/${Vpc}"}
+                  StringEquals: {"ec2:Attribute": SourceDestCheck}
+              # To tell the Auto Scaling group that a router is ready.
+              - Effect: Allow
+                Action: autoscaling:DescribeAutoScalingInstances
+                Resource: "*"
+              - Effect: Allow
+                Action: autoscaling:CompleteLifecycleAction
+                Resource: !Sub arn:${AWS::Partition}:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/${AWS::StackName}-routers
         # Lets the routers prove who they are to Tailscale, to join without a key.
         - PolicyName: tailscale-join
           PolicyDocument:
@@ -242,6 +258,7 @@ Resources:
         ImageId: !Ref ImageId
         InstanceType: t4g.micro # dnf runs out of memory on a nano
         IamInstanceProfile: {Arn: !GetAtt RouterInstanceProfile.Arn}
+        SecurityGroupIds: [!Ref RouterSecurityGroup]
         MetadataOptions: {HttpTokens: required}
         UserData:
           Fn::Base64: !Sub |
@@ -281,6 +298,7 @@ Resources:
               - path: /etc/default/tailrace
                 content: |
                   TAILRACE_DYNAMODB_TABLE=${Routers}
+                  TAILRACE_LAUNCH_HOOK=router-ready
                   # The routers' own subnets.
                   TAILRACE_EXCLUDE_CIDRS=10.231.0.0/22
             runcmd:
@@ -297,45 +315,38 @@ Resources:
               - systemctl daemon-reload
               - systemctl enable --now tailrace
 
-  RouterA:
-    Type: AWS::EC2::Instance
+  RouterGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
     DependsOn: DefaultRoute
+    # Replaces one router at a time, and launches the new one first.
+    UpdatePolicy:
+      AutoScalingInstanceRefresh:
+        Strategy: Rolling
+        Preferences:
+          MinHealthyPercentage: 100
+          MaxHealthyPercentage: 100
     Properties:
+      # RouterRole needs to know it, and can't refer to what depends on itself.
+      AutoScalingGroupName: !Sub "${AWS::StackName}-routers"
       LaunchTemplate:
         LaunchTemplateId: !Ref RouterLaunchTemplate
         Version: !GetAtt RouterLaunchTemplate.LatestVersionNumber
-      SubnetId: !Ref RouterSubnetA
-      SecurityGroupIds: [!Ref RouterSecurityGroup]
-      SourceDestCheck: false
+      VPCZoneIdentifier: [!Ref RouterSubnetA, !Ref RouterSubnetB, !Ref RouterSubnetC]
+      MinSize: "3"
+      DesiredCapacity: "3"
+      MaxSize: "4"
+      # A router takes its zone back only after being ready for 30 seconds.
+      DefaultInstanceWarmup: 60
+      # The daemon completes this one. An instance on which it doesn't get that
+      # far in time is replaced.
+      LifecycleHookSpecificationList:
+        - LifecycleHookName: router-ready
+          LifecycleTransition: autoscaling:EC2_INSTANCE_LAUNCHING
+          HeartbeatTimeout: 900
+          DefaultResult: ABANDON
       Tags:
-        - {Key: Name, Value: !Sub "${AWS::StackName}/router-a"}
-        - {Key: tailrace, Value: !Ref AWS::StackName}
-  RouterB:
-    Type: AWS::EC2::Instance
-    DependsOn: DefaultRoute
-    Properties:
-      LaunchTemplate:
-        LaunchTemplateId: !Ref RouterLaunchTemplate
-        Version: !GetAtt RouterLaunchTemplate.LatestVersionNumber
-      SubnetId: !Ref RouterSubnetB
-      SecurityGroupIds: [!Ref RouterSecurityGroup]
-      SourceDestCheck: false
-      Tags:
-        - {Key: Name, Value: !Sub "${AWS::StackName}/router-b"}
-        - {Key: tailrace, Value: !Ref AWS::StackName}
-  RouterC:
-    Type: AWS::EC2::Instance
-    DependsOn: DefaultRoute
-    Properties:
-      LaunchTemplate:
-        LaunchTemplateId: !Ref RouterLaunchTemplate
-        Version: !GetAtt RouterLaunchTemplate.LatestVersionNumber
-      SubnetId: !Ref RouterSubnetC
-      SecurityGroupIds: [!Ref RouterSecurityGroup]
-      SourceDestCheck: false
-      Tags:
-        - {Key: Name, Value: !Sub "${AWS::StackName}/router-c"}
-        - {Key: tailrace, Value: !Ref AWS::StackName}
+        - {Key: Name, Value: !Sub "${AWS::StackName}/router", PropagateAtLaunch: true}
+        - {Key: tailrace, Value: !Ref AWS::StackName, PropagateAtLaunch: true}
 
   # Echo servers, to see whether connections survive.
   ServerLaunchTemplate:
@@ -397,12 +408,10 @@ Resources:
 Outputs:
   ArtifactsBucket: {Value: !Ref Artifacts}
   RoutersTable: {Value: !Ref Routers}
-  RouterA: {Value: !Ref RouterA}
+  RouterGroup: {Value: !Ref RouterGroup}
   ServerAIp: {Value: !GetAtt ServerA.PrivateIp}
   PrivateRouteTableA: {Value: !Ref PrivateRouteTableA}
-  RouterB: {Value: !Ref RouterB}
   ServerBIp: {Value: !GetAtt ServerB.PrivateIp}
   PrivateRouteTableB: {Value: !Ref PrivateRouteTableB}
-  RouterC: {Value: !Ref RouterC}
   ServerCIp: {Value: !GetAtt ServerC.PrivateIp}
   PrivateRouteTableC: {Value: !Ref PrivateRouteTableC}

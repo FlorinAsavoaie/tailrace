@@ -26,6 +26,20 @@ Each router runs the same daemon. There is no central one. It talks to
 The controller knows the last two only as the interfaces `Network` and `Store`
 in `internal/controller`. `cmd/tailrace/platform.go` connects them to AWS.
 
+### Hooks
+
+What else a cloud provider has to do for a router is behind a third interface,
+`Hooks`. The controller calls each hook in the background and tries again until it
+has succeeded, once per start of the daemon:
+
+| Hook | When | On AWS |
+|---|---|---|
+| `Prepare` | at the start; the router isn't ready before it has succeeded | turns off the source/destination check |
+| `Ready` | when the router has read the route tables and its heartbeat says that it is ready | completes the launch hook of the Auto Scaling group |
+
+A leader whose daemon restarts goes on leading meanwhile. `Ready` doesn't mean that
+Tailscale has approved any subnets, as a router only finds out by advertising them.
+
 ### What is in DynamoDB
 
 All items of a cluster have its name as their partition key, so that a single
@@ -86,6 +100,7 @@ with subnets in several zones have no zone, so nobody serves them.
 
 ### Who may take the lead
 
+- Its `Prepare` [hook](#hooks) must have succeeded.
 - It must be **ready**, that is, certain of its state in the tailnet. After
   reconnecting, tailscaled says that it is online before it has applied what the
   control plane sent, and until then reports the old routes. So a router is ready
