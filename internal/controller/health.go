@@ -15,6 +15,9 @@ const failbackAfter = 30 * time.Second
 type readiness struct {
 	onlineSince time.Time
 	readySince  time.Time
+	// fenced is set when another router replaced us although we thought we were
+	// fine. We may have lost the control plane without having noticed.
+	fenced bool
 }
 
 // update returns whether this router is ready. online is whether tailscaled
@@ -27,10 +30,13 @@ func (r *readiness) update(online, current bool, now time.Time) bool {
 	if r.onlineSince.IsZero() {
 		r.onlineSince = now
 	}
+	if current {
+		r.fenced = false
+	}
 	// If we started after tailscaled connected, there may be nothing to hear
 	// from the control plane for a long time. What it said before is good
 	// enough once it has been connected for a while.
-	ready := current || now.Sub(r.onlineSince) >= failbackAfter
+	ready := current || !r.fenced && now.Sub(r.onlineSince) >= failbackAfter
 	if !ready {
 		r.readySince = time.Time{}
 	} else if r.readySince.IsZero() {
@@ -41,6 +47,12 @@ func (r *readiness) update(online, current bool, now time.Time) bool {
 
 // restart makes the time until this router has settled start again.
 func (r *readiness) restart() { r.readySince = time.Time{} }
+
+// fence keeps this router from being ready until its state is certain.
+func (r *readiness) fence() {
+	r.fenced = true
+	r.restart()
+}
 
 // settled reports whether a ready router has been so for long enough to replace
 // one that works.

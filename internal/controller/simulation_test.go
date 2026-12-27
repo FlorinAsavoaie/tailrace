@@ -230,6 +230,7 @@ func (r *router) Status(context.Context) (tailnet.Status, error) {
 	}
 	return r.view, nil
 }
+func (r *router) Doubt() { r.view.Current = false }
 func (r *router) PeerOffline(_ context.Context, addr string) bool {
 	return r.connected && !r.sim.routers[addr].controlOnline()
 }
@@ -352,6 +353,19 @@ func TestLeasesAreRenewed(t *testing.T) {
 	s.wantUnserved(nil)
 }
 
+func TestDeletedLeasesAreTakenAgain(t *testing.T) {
+	s := started(t)
+	clear(s.leases)
+	s.run(5 * time.Second)
+	s.wantLeaders(home)
+	for id, r := range s.routers {
+		if r.readiness.fenced {
+			t.Errorf("%s thinks that it was replaced", id)
+		}
+	}
+	s.wantUnserved(nil)
+}
+
 func TestFirstRouterServesAllUntilOthersJoin(t *testing.T) {
 	s := newSim(t)
 	s.start("b")
@@ -409,6 +423,27 @@ func TestCrash(t *testing.T) {
 
 func home2(az string) string { return "rtb-" + az }
 
+func TestCutOffRouterDoesNotInterfere(t *testing.T) {
+	for _, d := range []time.Duration{20 * time.Second, 40 * time.Second, 100 * time.Second, 5 * time.Minute} {
+		t.Run(d.String(), func(t *testing.T) {
+			s := started(t)
+			a := s.routers["a"]
+			a.cutOff() // but its daemon and AWS work
+			s.run(20 * time.Second)
+			s.wantUnserved(map[string]int{"rtb-a": 8})
+			s.run(d - 20*time.Second)
+			if s.leases["rtb-a"].Leader == "a" {
+				t.Error("a still leads")
+			}
+			s.wantUnserved(nil)
+			a.heal()
+			s.run(5 * time.Minute)
+			s.wantLeaders(home)
+			s.wantUnserved(map[string]int{"rtb-a": 2})
+		})
+	}
+}
+
 func TestTailscaleDown(t *testing.T) {
 	s := started(t)
 	c := s.routers["c"]
@@ -424,6 +459,22 @@ func TestTailscaleDown(t *testing.T) {
 	s.run(3 * time.Minute)
 	s.wantLeaders(home)
 	s.wantUnserved(map[string]int{"rtb-c": 2})
+}
+
+// With two routers there is no majority, so Tailscale has to notice.
+func TestTwoRoutersWaitForTailscale(t *testing.T) {
+	s := newSim(t)
+	s.start("a")
+	s.start("b")
+	s.run(3 * time.Minute)
+	before := maps.Clone(s.leases)
+	s.routers["b"].cutOff()
+	s.run(controlNotices - 10*time.Second)
+	if !maps.Equal(before, s.leases) {
+		t.Errorf("leases changed from %v to %v without a majority", before, s.leases)
+	}
+	s.run(time.Minute)
+	s.wantLeaders(map[string]string{"rtb-a": "a", "rtb-b": "a", "rtb-c": "a"})
 }
 
 func TestAllCutOffFromEachOtherChangesNothing(t *testing.T) {
@@ -445,6 +496,39 @@ func TestRouterThatNeverAnsweredCounts(t *testing.T) {
 	}
 	s.run(5 * time.Minute)
 	s.wantLeaders(home)
+}
+
+func TestWithoutPingsTailscaleDecides(t *testing.T) {
+	s := newSim(t)
+	s.noPing = true
+	for _, az := range []string{"a", "b", "c"} {
+		s.start(az)
+	}
+	s.run(5 * time.Minute)
+	s.wantLeaders(home)
+	s.routers["b"].cutOff()
+	s.run(controlNotices - 10*time.Second)
+	s.wantLeaders(home)
+	s.run(time.Minute)
+	s.wantLeaders(map[string]string{"rtb-a": "a", "rtb-b": "c", "rtb-c": "c"})
+}
+
+func TestRestartWhileStandingIn(t *testing.T) {
+	s := started(t)
+	s.routers["b"].cutOff()
+	s.run(20 * time.Second)
+	c := s.routers["c"]
+	if len(c.advertised) != 4 {
+		t.Fatalf("c advertises %v, want two subnets and two halves", c.advertised)
+	}
+	clear(s.unserved)
+	c.startDaemon()
+	s.run(3 * time.Minute)
+	s.wantLeaders(map[string]string{"rtb-b": "c"})
+	s.wantUnserved(nil)
+	if len(c.advertised) != 2 {
+		t.Errorf("c advertises %v, want no halves any more", c.advertised)
+	}
 }
 
 func TestStoreOutageChangesNothing(t *testing.T) {

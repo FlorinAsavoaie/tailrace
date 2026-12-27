@@ -102,9 +102,20 @@ func (c *Controller) elect(ctx context.Context, s snapshot, t cloud.RouteTable, 
 	if lease.Leader == me.ID && (me.Healthy || !c.leaving) {
 		return true, false
 	}
+	// Handing a table back to its own zone is the only good reason to lose it.
+	handedBack := t.Zone != "" && leader.Zone == t.Zone && me.Zone != t.Zone
+	// If there is no lease at all, it was deleted, and nobody has replaced us.
+	replaced := c.leading[t.ID] && lease.Leader != ""
+	if replaced && !handedBack && me.Healthy {
+		c.log.Warn("another router took over although we seemed fine", "table", t.ID, "leader", lease.Leader)
+		c.readiness.fence()
+		c.tailnet.Doubt()
+		return advertising, false
+	}
+
 	ready := slices.DeleteFunc(slices.Clone(s.live), func(m cluster.Member) bool { return !m.Ready })
 	_, meLive := find(me.ID)
-	candidate := meLive && me.Ready &&
+	candidate := meLive && me.Ready && !c.readiness.fenced &&
 		cluster.BestLeader(ready, t.Zone, *lease, n) == me.ID
 	if leaderLive {
 		// Only the table's own zone is reason enough to replace a live leader.

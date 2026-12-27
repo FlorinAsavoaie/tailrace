@@ -35,6 +35,9 @@ type Network interface {
 type Tailnet interface {
 	// Status fails if this node isn't connected to the control plane.
 	Status(context.Context) (tailnet.Status, error)
+	// Doubt makes Status report Current only after hearing from the control
+	// plane again.
+	Doubt()
 	// PeerOffline reports whether the control plane considers the node with
 	// the given address offline.
 	PeerOffline(ctx context.Context, addr string) bool
@@ -236,7 +239,7 @@ func (c *Controller) heartbeat(s snapshot, online bool) cluster.Member {
 		Zone:    c.cfg.Node.Zone,
 		Addr:    s.status.Addr,
 		Beat:    s.now.UnixNano(),
-		Healthy: online && !c.leaving,
+		Healthy: online && !c.readiness.fenced && !c.leaving,
 		Ready:   ready && !c.leaving,
 		Leaving: c.leaving,
 	}
