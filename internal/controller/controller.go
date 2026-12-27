@@ -70,6 +70,8 @@ type Config struct {
 	Node         cloud.Node
 	Filter       cidr.Filter    // which addresses to advertise
 	Destinations []netip.Prefix // the routes that lead to the tailnet
+	// DryRun logs changes instead of making them.
+	DryRun bool
 }
 
 // Controller makes one router serve each route table: it advertises the table's
@@ -292,10 +294,12 @@ func (c *Controller) heartbeat(s snapshot, online bool) cluster.Member {
 
 // exchange publishes our heartbeat and returns everybody's state.
 func (c *Controller) exchange(ctx context.Context, me cluster.Member) ([]cluster.Member, map[string]cluster.Lease, error) {
-	hbCtx, cancel := context.WithTimeout(ctx, c.pace.callTimeout())
-	defer cancel()
-	if err := c.store.Heartbeat(hbCtx, me); err != nil {
-		return nil, nil, err
+	if !c.cfg.DryRun {
+		hbCtx, cancel := context.WithTimeout(ctx, c.pace.callTimeout())
+		defer cancel()
+		if err := c.store.Heartbeat(hbCtx, me); err != nil {
+			return nil, nil, err
+		}
 	}
 	loadCtx, cancel := context.WithTimeout(ctx, c.pace.callTimeout())
 	defer cancel()
@@ -326,6 +330,10 @@ func (c *Controller) advertise(ctx context.Context, services map[string]service,
 	have = slices.SortedFunc(slices.Values(have), netip.Prefix.Compare)
 	if slices.Equal(want, have) {
 		c.changes.log("advertise", nil, "", "")
+		return
+	}
+	if c.cfg.DryRun {
+		c.changes.log("advertise", fmt.Errorf("%v instead of %v", want, have), "dry run: would advertise other routes", "")
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.pace.callTimeout())

@@ -41,6 +41,7 @@ All names start with `TAILRACE_`. Lists are separated by commas.
 | `DESTINATIONS` | `100.64.0.0/10` | what the network reaches through the tailnet; add `fd7a:115c:a1e0::/48` for IPv6 |
 | `CLUSTER` | `default` | separates groups sharing a DynamoDB table |
 | `PROVIDER` | `aws` | the cloud; there is only this one so far |
+| `DRY_RUN` | `false` | logs changes instead of making them, and takes no part in elections |
 | `SOCKET` | the platform's | tailscaled's socket |
 | `INSTANCE_ID`, `ZONE`, `NEXT_HOP`, `NETWORK` | from instance metadata | this router; on AWS the next hop, which routes point at, is a network interface ID, and the network a VPC ID |
 

@@ -41,6 +41,7 @@ func TestParseEverything(t *testing.T) {
 		"TAILRACE_ZONE=eu-central-1a",
 		"TAILRACE_NEXT_HOP=eni-1",
 		"TAILRACE_SOCKET=/run/ts.sock",
+		"TAILRACE_DRY_RUN=true",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -49,7 +50,7 @@ func TestParseEverything(t *testing.T) {
 		Provider: AWS, Cluster: "blue", DynamoDBTable: "x", IncludeCIDRs: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
 		Destinations: []netip.Prefix{netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("fd7a:115c:a1e0::/48")},
 		Node:         cloud.Node{ID: "i-1", Zone: "eu-central-1a", NextHop: "eni-1", Network: "vpc-1"},
-		Socket:       "/run/ts.sock",
+		Socket:       "/run/ts.sock", DryRun: true,
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %+v, want %+v", got, want)
@@ -70,6 +71,7 @@ func TestParseRejects(t *testing.T) {
 		"exclude typo":     {[]string{table, "EXCLUDE_CIDRS=10.0.0.1/8"}, []string{"EXCLUDE_CIDRS: ", "10.0.0.0/8"}},
 		"not a CIDR":       {[]string{table, "DESTINATIONS=tailnet"}, []string{"DESTINATIONS: "}},
 		"only commas":      {[]string{table, "DESTINATIONS=,"}, []string{"contains no CIDR"}},
+		"dry run":          {[]string{table, "DRY_RUN=maybe"}, []string{"DRY_RUN: "}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var environ []string

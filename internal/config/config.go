@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/FlorinAsavoaie/tailrace/internal/cloud"
@@ -43,6 +44,9 @@ type Config struct {
 	DynamoDBTable string
 	// Socket (SOCKET) is tailscaled's, or empty for the platform's default.
 	Socket string
+	// DryRun (DRY_RUN) logs changes instead of making them, and takes no part
+	// in elections.
+	DryRun bool
 }
 
 // Parse reads the configuration from an environment in the form of os.Environ.
@@ -105,6 +109,14 @@ func Parse(environ []string) (*Config, error) {
 	}
 	if len(cfg.Destinations) == 0 && len(errs) == 0 {
 		fail("DESTINATIONS", "contains no CIDR")
+	}
+
+	for name, dst := range map[string]*bool{"DRY_RUN": &cfg.DryRun} {
+		value := vars.take(name, "false")
+		var err error
+		if *dst, err = strconv.ParseBool(value); err != nil {
+			fail(name, "%q is neither true nor false", value)
+		}
 	}
 
 	// Whoever misspells a variable should hear of it.

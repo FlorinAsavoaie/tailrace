@@ -127,7 +127,7 @@ func (c *Controller) elect(ctx context.Context, s snapshot, t cloud.RouteTable, 
 	gone := lease.Leader != "" && !leaderLive && !c.departing[lease.Leader]
 	if candidate {
 		// Become able to serve first. Leading without that helps nobody.
-		if slices.Contains(me.Serving, t.ID) {
+		if slices.Contains(me.Serving, t.ID) && !c.cfg.DryRun {
 			next := cluster.Lease{Table: t.ID, Leader: me.ID, Term: lease.Term + 1, Expires: s.now.Add(leaseExpiry)}
 			if c.setLease(ctx, next) {
 				*lease = next
@@ -142,7 +142,7 @@ func (c *Controller) elect(ctx context.Context, s snapshot, t cloud.RouteTable, 
 // appointSecondaries chooses a secondary for each table we lead, and renews the
 // leases.
 func (c *Controller) appointSecondaries(ctx context.Context, leases map[string]cluster.Lease, s snapshot) {
-	if !s.me.Healthy {
+	if !s.me.Healthy || c.cfg.DryRun {
 		return
 	}
 	n := 0

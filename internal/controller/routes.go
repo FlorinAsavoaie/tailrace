@@ -156,6 +156,10 @@ func (r *routeSyncer) syncRoute(ctx context.Context, t cloud.RouteTable, dest ne
 		return false, nil
 	}
 	log := r.log.With("table", t.ID, "destination", dest, "next_hop", node.NextHop, "previous", old.NextHop)
+	if r.cfg.DryRun {
+		log.Info("dry run: would point route at us")
+		return false, nil
+	}
 	// Reading the tables took a while. Make sure we still lead.
 	_, leases, err := r.store.Load(ctx)
 	if err != nil {
