@@ -266,7 +266,17 @@ func (s *sim) SetRoute(_ context.Context, table cloud.RouteTable, dest netip.Pre
 
 func TestEachServesItsZone(t *testing.T) {
 	s := started(t)
+	secondaryOf := map[string]int{}
+	for table, l := range s.leases {
+		if l.Secondary == l.Leader {
+			t.Errorf("%s has its leader as secondary", table)
+		}
+		secondaryOf[l.Secondary]++
+	}
 	for _, az := range []string{"a", "b", "c"} {
+		if secondaryOf[az] != 1 {
+			t.Errorf("%s is secondary for %d tables, want 1", az, secondaryOf[az])
+		}
 		if want := s.tables["rtb-"+az].Subnets; !slices.Equal(s.routers[az].advertised, want) {
 			t.Errorf("%s advertises %v, want only %v", az, s.routers[az].advertised, want)
 		}

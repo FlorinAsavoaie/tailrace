@@ -88,6 +88,30 @@ func (c *Controller) elect(ctx context.Context, s snapshot, t cloud.RouteTable, 
 	return advertising && !(leaderLive && slices.Contains(leader.Serving, t.ID))
 }
 
+// appointSecondaries chooses a secondary for each table we lead.
+func (c *Controller) appointSecondaries(ctx context.Context, leases map[string]cluster.Lease, s snapshot) {
+	if !s.me.Healthy {
+		return
+	}
+	n := 0
+	for _, id := range c.tableIDs() {
+		lease := leases[id]
+		if lease.Leader != s.me.ID {
+			continue
+		}
+		secondary := cluster.PickSecondary(s.live, s.me, c.tables[id].Zone, n)
+		n++
+		if secondary == lease.Secondary {
+			continue
+		}
+		lease.Secondary = secondary
+		lease.Term++
+		if c.setLease(ctx, lease) {
+			c.log.Info("secondary appointed", "table", id, "secondary", secondary)
+		}
+	}
+}
+
 func (c *Controller) setLease(ctx context.Context, l cluster.Lease) bool {
 	ctx, cancel := context.WithTimeout(ctx, c.pace.callTimeout())
 	defer cancel()

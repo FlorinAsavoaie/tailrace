@@ -144,6 +144,7 @@ func (c *Controller) tick(ctx context.Context, now time.Time) {
 	}
 	s.live = c.liveMembers(ctx, members, s.me, now)
 	services := c.lead(ctx, s, leases)
+	c.appointSecondaries(ctx, leases, s)
 
 	if !online {
 		clear(c.owned)
