@@ -8,7 +8,7 @@ Each route table is served by one router at a time, which advertises the table's
 subnets to the tailnet and is the target of its tailnet routes. So traffic takes
 the same router both ways, which it has to without SNAT. A router in the same
 availability zone as the subnets is preferred, and another one takes over if it
-fails.
+fails. [docs/architecture.md](docs/architecture.md) explains how.
 
 The daemon finds the route tables itself: all those of its VPC that subnets use.
 Only these subnets are advertised. Other routes, such as those to peering
@@ -94,7 +94,7 @@ their lists don't select subnets of the same route table.
   ```
 
   The rule must cover smaller ranges as well, as this one does, because a router
-  that takes over advertises each subnet as two halves
+  that takes over [advertises each subnet as two halves](docs/architecture.md#when-the-old-leader-is-gone)
   for a while. The routers should also be allowed to see each other in the
   tailnet. Otherwise they can't tell that Tailscale has lost one whose daemon is
   still running.
@@ -177,7 +177,7 @@ every non-default setting.
 
 The capacity of the DynamoDB table decides how often the routers check in, and so
 both the cost and how soon they notice a missing heartbeat. There is nothing to
-configure in the daemon, which adapts to the capacity.
+configure in the daemon, which [adapts to the capacity](docs/architecture.md#pace).
 For three routers, at the prices of us-east-1:
 
 | Read and write units, each | Per month | Heartbeat | Gone after |
