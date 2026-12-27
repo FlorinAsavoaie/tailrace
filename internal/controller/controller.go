@@ -70,6 +70,10 @@ type Config struct {
 	Node         cloud.Node
 	Filter       cidr.Filter    // which addresses to advertise
 	Destinations []netip.Prefix // the routes that lead to the tailnet
+	// SameZoneOnly keeps routers from serving route tables of other zones than
+	// their own, even if nobody else can. Nobody serves tables without a single
+	// zone then.
+	SameZoneOnly bool
 	// DryRun logs changes instead of making them.
 	DryRun bool
 }
@@ -361,7 +365,8 @@ func (c *Controller) updateOwned(st tailnet.Status) {
 // handedOver reports whether nobody needs us any more.
 func (c *Controller) handedOver(s snapshot, services map[string]service) bool {
 	for id, t := range c.tables {
-		if !slices.ContainsFunc(s.live, func(m cluster.Member) bool { return m.ID != s.me.ID }) {
+		successors := c.eligible(s.live, t)
+		if !slices.ContainsFunc(successors, func(m cluster.Member) bool { return m.ID != s.me.ID }) {
 			continue // there is nobody to hand it over to
 		}
 		// Stay until the control plane has confirmed that our routes are gone.

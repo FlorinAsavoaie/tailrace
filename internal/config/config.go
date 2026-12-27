@@ -44,6 +44,9 @@ type Config struct {
 	DynamoDBTable string
 	// Socket (SOCKET) is tailscaled's, or empty for the platform's default.
 	Socket string
+	// SameZoneOnly (SAME_ZONE_ONLY) keeps routers from serving route tables of
+	// other zones than their own, even if nobody else can.
+	SameZoneOnly bool
 	// DryRun (DRY_RUN) logs changes instead of making them, and takes no part
 	// in elections.
 	DryRun bool
@@ -111,7 +114,7 @@ func Parse(environ []string) (*Config, error) {
 		fail("DESTINATIONS", "contains no CIDR")
 	}
 
-	for name, dst := range map[string]*bool{"DRY_RUN": &cfg.DryRun} {
+	for name, dst := range map[string]*bool{"SAME_ZONE_ONLY": &cfg.SameZoneOnly, "DRY_RUN": &cfg.DryRun} {
 		value := vars.take(name, "false")
 		var err error
 		if *dst, err = strconv.ParseBool(value); err != nil {

@@ -41,6 +41,7 @@ All names start with `TAILRACE_`. Lists are separated by commas.
 | `DESTINATIONS` | `100.64.0.0/10` | what the network reaches through the tailnet; add `fd7a:115c:a1e0::/48` for IPv6 |
 | `CLUSTER` | `default` | separates groups sharing a DynamoDB table |
 | `PROVIDER` | `aws` | the cloud; there is only this one so far |
+| `SAME_ZONE_ONLY` | `false` | routers serve only route tables of their own zone, see [below](#operation); must be the same on all routers |
 | `DRY_RUN` | `false` | logs changes instead of making them, and takes no part in elections |
 | `SOCKET` | the platform's | tailscaled's socket |
 | `INSTANCE_ID`, `ZONE`, `NEXT_HOP`, `NETWORK` | from instance metadata | this router; on AWS the next hop, which routes point at, is a network interface ID, and the network a VPC ID |
@@ -138,5 +139,9 @@ every non-default setting.
 - **Run at least three routers** if you can. With only two, it can take a minute
   until one notices that the other has lost Tailscale while its machine still
   runs.
+- **With `SAME_ZONE_ONLY`** routers of other zones never stand in. A zone whose only
+  router is gone or rebooting is cut off from the tailnet until it is back, so run
+  two routers per zone. Nobody serves route tables with subnets in several zones.
+  The daemon warns about route tables that nobody may serve.
 - **Without DynamoDB** everything stays as it is, but nobody takes over from a
   router that fails.

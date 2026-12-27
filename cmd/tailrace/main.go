@@ -46,7 +46,7 @@ func run(ctx context.Context, args, environ []string, log *slog.Logger) error {
 		return fmt.Errorf("connecting to %s: %w", cfg.Provider, err)
 	}
 	log.Info("starting", "provider", cfg.Provider, "cluster", cfg.Cluster, "instance", p.node.ID,
-		"zone", p.node.Zone, "next_hop", p.node.NextHop, "network", p.node.Network, "dry_run", cfg.DryRun)
+		"zone", p.node.Zone, "next_hop", p.node.NextHop, "network", p.node.Network, "same_zone_only", cfg.SameZoneOnly, "dry_run", cfg.DryRun)
 
 	ts := tailscaled.New(cfg.Socket, log)
 	changed := make(chan struct{}, 1)
@@ -57,6 +57,7 @@ func run(ctx context.Context, args, environ []string, log *slog.Logger) error {
 		Node:         p.node,
 		Filter:       cidr.Filter{Include: cfg.IncludeCIDRs, Exclude: cfg.ExcludeCIDRs},
 		Destinations: cfg.Destinations,
+		SameZoneOnly: cfg.SameZoneOnly,
 		DryRun:       cfg.DryRun,
 	}, p.network, ts, p.store, log).Run(ctx, changed, func() bool { return !cfg.DryRun && systemStopping() })
 	return nil

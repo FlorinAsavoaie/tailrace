@@ -16,6 +16,12 @@ func ring(members []Member, after Member) []Member {
 	return slices.Concat(sorted[i:], sorted[:i])
 }
 
+// InZone returns the members in the given zone. Nobody is in the zone "", which
+// is that of route tables without a single one.
+func InZone(members []Member, zone string) []Member {
+	return slices.DeleteFunc(slices.Clone(members), func(m Member) bool { return zone == "" || m.Zone != zone })
+}
+
 // BestLeader returns who should lead a route table that has lost its leader:
 // a router in the table's own zone, else the secondary, else
 // anyone. Tables without any preference are spread by their index n.

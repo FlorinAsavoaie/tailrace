@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"math"
@@ -20,18 +21,19 @@ import (
 // The simulation runs several routers against a model of Tailscale's control
 // plane, the store and a cloud network, one second at a time.
 type sim struct {
-	t       *testing.T
-	now     time.Time
-	routers map[string]*router
-	members map[string]cluster.Member
-	leases  map[string]cluster.Lease
-	storeOK bool
-	filter  cidr.Filter
-	refused []netip.Prefix // what is never approved
-	noPing  bool           // the tailnet doesn't let routers ping each other
-	mute    string         // a router that works but doesn't answer pings
-	split   bool           // whether anybody ever advertised halves
-	tables  map[string]*cloud.RouteTable
+	t            *testing.T
+	now          time.Time
+	routers      map[string]*router
+	members      map[string]cluster.Member
+	leases       map[string]cluster.Lease
+	storeOK      bool
+	sameZoneOnly bool
+	filter       cidr.Filter
+	refused      []netip.Prefix // what is never approved
+	noPing       bool           // the tailnet doesn't let routers ping each other
+	mute         string         // a router that works but doesn't answer pings
+	split        bool           // whether anybody ever advertised halves
+	tables       map[string]*cloud.RouteTable
 	// unserved counts the seconds in which a table's traffic went nowhere.
 	unserved map[string]int
 }
@@ -97,6 +99,7 @@ func (r *router) startDaemon() {
 		Node:         cloud.Node{ID: r.id, Zone: r.id[:1], NextHop: "eni-" + r.id},
 		Filter:       r.sim.filter,
 		Destinations: []netip.Prefix{tailnet.IPv4Range()},
+		SameZoneOnly: r.sim.sameZoneOnly,
 	}
 	r.Controller = New(cfg, r.sim, r, r, slog.New(slog.NewTextHandler(r, nil)))
 	r.routes.background = func(f func()) { f() }
@@ -701,4 +704,124 @@ func TestRouteTablesComeAndGo(t *testing.T) {
 	clear(s.unserved)
 	s.run(time.Minute)
 	s.wantUnserved(nil)
+}
+
+func startedSameZoneOnly(t *testing.T, ids ...string) *sim {
+	s := newSim(t)
+	s.sameZoneOnly = true
+	for _, id := range ids {
+		s.start(id)
+	}
+	s.run(3 * time.Minute)
+	clear(s.unserved)
+	return s
+}
+
+// wantOwnZoneOnly checks that no router advertises another zone's subnets.
+func (s *sim) wantOwnZoneOnly() {
+	s.t.Helper()
+	for id, r := range s.routers {
+		own := s.tables["rtb-"+id[:1]].Subnets
+		own = slices.Concat(own, tailnet.Halves(own))
+		if !tailnet.ContainsAll(own, r.advertised) {
+			s.t.Errorf("%s advertises %v, want nothing but %v", id, r.advertised, own)
+		}
+	}
+}
+
+func TestSameZoneOnlyLoneRouterIsNotReplaced(t *testing.T) {
+	s := startedSameZoneOnly(t, "a", "b", "c")
+	s.wantLeaders(home)
+	for table, l := range s.leases {
+		if l.Secondary != "" {
+			t.Errorf("%s has secondary %q, want none", table, l.Secondary)
+		}
+	}
+	s.routers["b"].crash()
+	s.run(3 * time.Minute)
+	s.wantLeaders(home)
+	s.wantOwnZoneOnly()
+	s.wantUnserved(map[string]int{"rtb-b": 180})
+	s.start("b")
+	s.run(time.Minute)
+	s.wantUnserved(map[string]int{"rtb-b": 5})
+}
+
+func TestSameZoneOnlyFailsOverWithinZone(t *testing.T) {
+	s := startedSameZoneOnly(t, "a", "a2", "b", "c")
+	first := s.leases["rtb-a"]
+	if first.Leader[:1] != "a" || first.Secondary == "" || first.Secondary[:1] != "a" {
+		t.Fatalf("lease = %+v, want both routers of zone a", first)
+	}
+	s.routers[first.Leader].crash()
+	s.run(3 * time.Minute)
+	s.wantLeaders(map[string]string{"rtb-a": first.Secondary, "rtb-b": "b", "rtb-c": "c"})
+	s.wantOwnZoneOnly()
+	s.wantUnserved(map[string]int{"rtb-a": 8})
+	s.start(first.Leader)
+	s.run(3 * time.Minute)
+	s.wantUnserved(nil)
+	s.routers[first.Secondary].leaving = true
+	s.run(20 * time.Second)
+	s.wantLeaders(map[string]string{"rtb-a": first.Leader})
+	s.wantUnserved(map[string]int{"rtb-a": 2})
+}
+
+func TestSameZoneOnlyLoneRouterShutsDownPromptly(t *testing.T) {
+	s := startedSameZoneOnly(t, "a", "b", "c")
+	s.routers["a"].leaving = true
+	s.run(4 * time.Second)
+	if s.routers["a"].running {
+		t.Error("a waits although nobody can take over")
+	}
+}
+
+func TestSameZoneOnlyTurnedOnWhileStandingIn(t *testing.T) {
+	for _, homeIsBack := range []bool{true, false} {
+		t.Run(fmt.Sprintf("home=%v", homeIsBack), func(t *testing.T) {
+			s := started(t)
+			s.routers["b"].crash()
+			s.run(3 * time.Minute)
+			if homeIsBack {
+				s.start("b")
+				s.run(5 * time.Second)
+			}
+			if s.leases["rtb-b"].Leader == "b" {
+				t.Fatal("nobody stands in for b")
+			}
+			clear(s.unserved)
+			s.sameZoneOnly = true
+			for _, r := range s.routers {
+				if r.running {
+					r.startDaemon()
+				}
+			}
+			s.run(2 * time.Minute)
+			s.wantOwnZoneOnly()
+			if homeIsBack {
+				s.wantLeaders(home)
+				s.wantUnserved(map[string]int{"rtb-b": 2})
+				return
+			}
+			clear(s.unserved)
+			s.start("b")
+			s.run(time.Minute)
+			s.wantLeaders(home)
+			s.wantUnserved(map[string]int{"rtb-b": 8})
+		})
+	}
+}
+
+func TestSameZoneOnlyLeavesMixedTablesAlone(t *testing.T) {
+	s := newSim(t)
+	s.sameZoneOnly = true
+	s.tables["rtb-c"].Zone = ""
+	for _, id := range []string{"a", "b", "c"} {
+		s.start(id)
+	}
+	s.run(3 * time.Minute)
+	s.wantLeaders(map[string]string{"rtb-a": "a", "rtb-b": "b", "rtb-c": ""})
+	if got := s.routers["c"].advertised; len(got) != 0 {
+		t.Errorf("c advertises %v, want nothing", got)
+	}
 }

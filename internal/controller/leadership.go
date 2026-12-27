@@ -65,8 +65,12 @@ func (c *Controller) liveMembers(ctx context.Context, members []cluster.Member, 
 // what to do about each of them.
 func (c *Controller) lead(ctx context.Context, s snapshot, leases map[string]cluster.Lease) map[string]service {
 	services := map[string]service{}
+	var orphans []string
 	for i, id := range c.tableIDs() {
 		t := c.tables[id]
+		if len(c.eligible(s.live, t)) == 0 && len(s.live) > 0 {
+			orphans = append(orphans, id)
+		}
 		lease := leases[id]
 		lease.Table = id
 		advertise, takeOver := c.elect(ctx, s, t, i, &lease)
@@ -82,7 +86,20 @@ func (c *Controller) lead(ctx context.Context, s snapshot, leases map[string]clu
 			c.log.Info("leader changed", "table", id, "leader", lease.Leader, "leading", leading)
 		}
 	}
+	var err error
+	if len(orphans) > 0 {
+		err = fmt.Errorf("route tables %v", orphans)
+	}
+	c.changes.log("orphans", err, "no working router is in the zone of these, so nobody may serve them", "all route tables have a router in their zone again")
 	return services
+}
+
+// eligible returns the live routers that may serve a route table.
+func (c *Controller) eligible(live []cluster.Member, t cloud.RouteTable) []cluster.Member {
+	if !c.cfg.SameZoneOnly {
+		return live
+	}
+	return cluster.InZone(live, t.Zone)
 }
 
 // elect decides about the leadership of the n-th table, updating lease if we
@@ -99,6 +116,15 @@ func (c *Controller) elect(ctx context.Context, s snapshot, t cloud.RouteTable, 
 	}
 	leader, leaderLive := find(lease.Leader)
 	unfit := func(m cluster.Member) bool { return slices.Contains(m.Unfit, t.ID) }
+	eligible := c.eligible(s.live, t)
+
+	if c.cfg.SameZoneOnly && (t.Zone == "" || me.Zone != t.Zone) {
+		// We may still serve it from before that was forbidden. Go on only for as
+		// long as a router that may is about to take over.
+		successor := slices.ContainsFunc(eligible, func(m cluster.Member) bool { return !unfit(m) })
+		taken := leaderLive && leader.ID != me.ID && slices.Contains(leader.Serving, t.ID)
+		return advertising && successor && !taken, false
+	}
 
 	if lease.Leader == me.ID && (me.Healthy || !c.leaving) {
 		return true, false
@@ -114,12 +140,15 @@ func (c *Controller) elect(ctx context.Context, s snapshot, t cloud.RouteTable, 
 		return advertising, false
 	}
 
-	ready := slices.DeleteFunc(slices.Clone(s.live), func(m cluster.Member) bool { return !m.Ready })
+	ready := slices.DeleteFunc(slices.Clone(eligible), func(m cluster.Member) bool { return !m.Ready })
 	fit := slices.DeleteFunc(slices.Clone(ready), unfit)
 	_, meLive := find(me.ID)
 	candidate := meLive && me.Ready && !c.readiness.fenced &&
 		(cluster.BestLeader(ready, t.Zone, *lease, n) == me.ID || cluster.BestLeader(fit, t.Zone, *lease, n) == me.ID)
-	if leaderLive && !unfit(leader) {
+	// A leader that may not serve the table any more has withdrawn, unless it is
+	// waiting for us.
+	withdrawn := c.cfg.SameZoneOnly && leader.Zone != t.Zone && !slices.Contains(leader.Serving, t.ID)
+	if leaderLive && !unfit(leader) && !withdrawn {
 		// Only the table's own zone is reason enough to replace a live leader.
 		candidate = candidate && me.Zone == t.Zone && leader.Zone != t.Zone && c.readiness.settled(s.now)
 	}
@@ -152,7 +181,7 @@ func (c *Controller) appointSecondaries(ctx context.Context, leases map[string]c
 		if lease.Leader != s.me.ID {
 			continue
 		}
-		secondary := cluster.PickSecondary(s.live, s.me, c.tables[id].Zone, n)
+		secondary := cluster.PickSecondary(c.eligible(s.live, c.tables[id]), s.me, c.tables[id].Zone, n)
 		n++
 		appoint := secondary != lease.Secondary
 		if !appoint {
