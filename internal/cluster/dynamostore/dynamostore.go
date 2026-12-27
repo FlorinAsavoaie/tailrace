@@ -28,14 +28,15 @@ const (
 // memberRecord is how a cluster.Member is stored. Routers of different versions
 // share a table during an upgrade, so attributes must not be renamed.
 type memberRecord struct {
-	ID      string   `dynamodbav:"-"` // part of the key
-	Zone    string   `dynamodbav:"az"`
-	Addr    string   `dynamodbav:"addr"`
-	Beat    int64    `dynamodbav:"beat"`
-	Healthy bool     `dynamodbav:"healthy"`
-	Ready   bool     `dynamodbav:"ready"`
-	Leaving bool     `dynamodbav:"leaving"`
-	Serving []string `dynamodbav:"serving"`
+	ID          string   `dynamodbav:"-"` // part of the key
+	Zone        string   `dynamodbav:"az"`
+	Addr        string   `dynamodbav:"addr"`
+	Beat        int64    `dynamodbav:"beat"`
+	Healthy     bool     `dynamodbav:"healthy"`
+	Ready       bool     `dynamodbav:"ready"`
+	Leaving     bool     `dynamodbav:"leaving"`
+	Serving     []string `dynamodbav:"serving"`
+	Unreachable []string `dynamodbav:"unreachable"`
 }
 
 // leaseRecord is how a cluster.Lease is stored. The same applies.

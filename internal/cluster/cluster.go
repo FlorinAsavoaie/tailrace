@@ -23,6 +23,8 @@ type Member struct {
 	Leaving bool
 	// Serving are the route tables whose subnets it advertises with approval.
 	Serving []string
+	// Unreachable are the routers that it can't reach through Tailscale.
+	Unreachable []string
 }
 
 // Lease says who leads a route table.

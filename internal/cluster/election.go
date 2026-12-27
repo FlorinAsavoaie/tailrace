@@ -58,3 +58,31 @@ func PickSecondary(live []Member, leader Member, zone string, n int) string {
 	}
 	return others[n%len(others)].ID
 }
+
+// LostByMajority returns the IDs of the members that more than half of all
+// members can't reach. Without such a majority, as with one of two, nobody can
+// say which side of a broken connection is at fault.
+func LostByMajority(members []Member) map[string]bool {
+	votes := map[string]int{}
+	for _, voter := range members {
+		var against []string
+		for _, m := range members {
+			if m.ID != voter.ID && slices.Contains(voter.Unreachable, m.ID) {
+				against = append(against, m.ID)
+			}
+		}
+		if len(against) == len(members)-1 {
+			continue // it reaches nobody, so it is probably cut off itself
+		}
+		for _, id := range against {
+			votes[id]++
+		}
+	}
+	lost := map[string]bool{}
+	for id, n := range votes {
+		if 2*n > len(members) {
+			lost[id] = true
+		}
+	}
+	return lost
+}
