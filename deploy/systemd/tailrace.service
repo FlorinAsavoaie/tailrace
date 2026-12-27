@@ -1,0 +1,30 @@
+[Unit]
+Description=Sync cloud route tables with Tailscale subnet routers
+Wants=network-online.target
+After=network-online.target tailscaled.service
+StartLimitIntervalSec=0
+
+[Service]
+# All of the configuration. cloud-init writes it from the instance's cloud-config.
+EnvironmentFile=/etc/default/tailrace
+ExecStart=/usr/local/bin/tailrace
+Restart=always
+RestartSec=5
+
+# tailscaled only lets root change the advertised routes. Nothing else needs
+# privileges, so everything but the user ID is taken away.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

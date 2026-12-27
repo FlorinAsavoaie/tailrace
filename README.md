@@ -1,0 +1,118 @@
+# tailrace
+
+A daemon for Tailscale subnet routers on EC2. Run it on several routers and they
+share the work of connecting VPC route tables to the tailnet, and stand in for
+each other.
+
+Each route table is served by one router at a time, which advertises the table's
+subnets to the tailnet and is the target of its tailnet routes. So traffic takes
+the same router both ways, which it has to without SNAT. A router in the same
+availability zone as the subnets is preferred, and another one takes over if it
+fails.
+
+The daemon finds the route tables itself: all those of its VPC that subnets use.
+Only these subnets are advertised. Other routes, such as those to peering
+connections or transit gateways, are not.
+
+## Configuration
+
+The daemon is configured by environment variables only, and those come from the
+instance's cloud-config, the same on all routers. cloud-init writes them to
+`/etc/default/tailrace`, where the systemd unit reads them:
+
+```yaml
+#cloud-config
+write_files:
+  - path: /etc/default/tailrace
+    content: |
+      TAILRACE_DYNAMODB_TABLE=tailscale-routers
+```
+
+cloud-init writes files only on an instance's
+first boot, so replace the routers to change something.
+
+All names start with `TAILRACE_`. Lists are separated by commas.
+
+| Variable | Default | |
+|---|---|---|
+| `DYNAMODB_TABLE` | required on AWS | where the routers coordinate |
+| `DESTINATIONS` | `100.64.0.0/10` | what the network reaches through the tailnet; add `fd7a:115c:a1e0::/48` for IPv6 |
+| `CLUSTER` | `default` | separates groups sharing a DynamoDB table |
+| `PROVIDER` | `aws` | the cloud; there is only this one so far |
+| `SOCKET` | the platform's | tailscaled's socket |
+| `INSTANCE_ID`, `ZONE`, `NEXT_HOP`, `NETWORK` | from instance metadata | this router; on AWS the next hop, which routes point at, is a network interface ID, and the network a VPC ID |
+
+The daemon refuses to start with unknown variables of that prefix, so that typos
+don't go unnoticed. The AWS SDK's own variables work as well: `AWS_REGION`
+overrides the region, and hosts without IPv4 internet access need
+`AWS_USE_DUALSTACK_ENDPOINT=true`.
+
+## What is advertised
+
+**By default, every subnet of the VPC**, including those with databases. Who may
+use them is up to Tailscale: `autoApprovers` decide which are routed, and the
+access rules who reaches them. The rules of a new tailnet allow everything, so
+review them first.
+
+Subnets in Tailscale's own ranges, which include `100.64.0.0/10`, are never
+advertised. New subnets and route tables are noticed within 2 minutes.
+
+The daemon leaves route tables alone that already lead a destination to something
+other than a network interface, such as a transit gateway, and doesn't advertise
+their subnets. It logs a warning about them.
+
+It does replace routes that lead to any network interface, since that may be a
+router that is gone.
+
+## Requirements
+
+- **Tailnet policy:** `autoApprovers` for the VPC's range. Routers advertise
+  another zone's subnets only when they are needed, which is no time to wait for
+  somebody to approve them.
+
+  ```json
+  "autoApprovers": {"routes": {"10.0.0.0/16": ["tag:aws-router"]}}
+  ```
+
+  The routers should also be allowed to see each other in the
+  tailnet. Otherwise they can't tell that Tailscale has lost one whose daemon is
+  still running.
+- **DynamoDB:** a table with the string keys `cluster` (partition) and `id`
+  (sort), and time to live enabled on `expires`. Without that, routers and route
+  tables that no longer exist leave items behind forever.
+- **IAM:** `ec2:DescribeRouteTables` and `ec2:DescribeSubnets` on `*`;
+  `ec2:CreateRoute` and `ec2:ReplaceRoute` on the VPC's route tables, which the
+  condition key `ec2:Vpc` can express;
+  `dynamodb:Query` and `PutItem` on the DynamoDB table.
+- **Instance:** source/destination check disabled, IP forwarding enabled.
+- **DNS:** `tailscale set --accept-dns=false`. Otherwise the router's DNS goes
+  through tailscaled, and the daemon can't reach AWS while that is down.
+- **CloudFormation and Terraform:** don't declare the tailnet routes. The daemon
+  creates and owns them. Terraform removes them from an `aws_route_table` with
+  inline `route` blocks, so use separate `aws_route` resources there.
+
+## Installing
+
+```sh
+make build   # dist/tailrace-linux-{amd64,arm64}
+```
+
+Install it as `/usr/local/bin/tailrace` along with
+[the systemd unit](deploy/systemd/tailrace.service).
+
+The daemon owns the list of advertised routes and removes everything else from
+it, except exit node routes. Because it changes tailscaled's preferences, later
+changes should be made with `tailscale set`; `tailscale up` insists on repeating
+every non-default setting.
+
+## Operation
+
+- **Restarting** the daemon changes nothing.
+- **Returning routers** take their own zone back after being healthy for 30
+  seconds.
+- **Replace routers one at a time**, and wait for the new one to have joined before
+  terminating the next. CloudFormation and Auto Scaling consider an instance ready
+  long before that unless told otherwise, with a `CreationPolicy` or a lifecycle
+  hook. Replacing all three at once took every zone down for 34 seconds.
+- **Without DynamoDB** everything stays as it is, but nobody takes over from a
+  router that fails.

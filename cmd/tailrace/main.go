@@ -1,25 +1,56 @@
 // Command tailrace makes a group of Tailscale subnet routers share
 // the work of connecting a cloud network's route tables to a tailnet.
+//
+// It is configured by environment variables, which package config describes.
 package main
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/FlorinAsavoaie/tailrace/internal/config"
+	"github.com/FlorinAsavoaie/tailrace/internal/controller"
+	"github.com/FlorinAsavoaie/tailrace/internal/tailnet/tailscaled"
 )
 
 func main() {
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	if err := run(os.Args[1:], log); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := run(ctx, os.Args[1:], os.Environ(), log); err != nil {
 		log.Error("exiting", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(args []string, log *slog.Logger) error {
+func run(ctx context.Context, args, environ []string, log *slog.Logger) error {
 	if len(args) > 0 {
-		return errors.New("arguments are not supported")
+		return errors.New("arguments are not supported, use " + config.Prefix + "* environment variables")
 	}
-	log.Info("nothing to do yet")
+	cfg, err := config.Parse(environ)
+	if err != nil {
+		return fmt.Errorf("reading the configuration:\n%w", err)
+	}
+	p, err := connect(ctx, cfg)
+	if err != nil {
+		return fmt.Errorf("connecting to %s: %w", cfg.Provider, err)
+	}
+	log.Info("starting", "provider", cfg.Provider, "cluster", cfg.Cluster, "instance", p.node.ID,
+		"zone", p.node.Zone, "next_hop", p.node.NextHop, "network", p.node.Network)
+
+	ts := tailscaled.New(cfg.Socket, log)
+	changed := make(chan struct{}, 1)
+	go ts.Watch(ctx, changed)
+
+	controller.New(controller.Config{
+		Node:         p.node,
+		Destinations: cfg.Destinations,
+	}, p.network, ts, p.store, log).Run(ctx, changed)
 	return nil
 }
