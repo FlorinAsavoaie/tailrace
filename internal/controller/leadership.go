@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -18,19 +20,31 @@ const (
 	leaseRenewal = 6 * time.Hour
 )
 
-// liveMembers returns the routers that can lead.
+// liveMembers returns the routers that can lead, and tracks whom to ping.
 func (c *Controller) liveMembers(ctx context.Context, members []cluster.Member, me cluster.Member, now time.Time) []cluster.Member {
 	ctx, cancel := context.WithTimeout(ctx, c.pace.callTimeout())
 	defer cancel()
 	others := c.heartbeats.alive(members, me.ID, c.pace.interval, now)
+	addrs := map[string]string{}
 	c.departing = map[string]bool{}
 	for _, m := range others {
 		c.departing[m.ID] = m.Leaving
+		if m.Addr != "" {
+			addrs[m.ID] = m.Addr
+		}
 	}
+	c.reach.SetPeers(addrs)
+
+	lost := cluster.LostByMajority(append([]cluster.Member{me}, others...))
+	var err error
+	if len(lost) > 0 {
+		err = fmt.Errorf("%v", slices.Sorted(maps.Keys(lost)))
+	}
+	c.changes.log("lost", err, "most routers can't reach these through Tailscale", "most routers reach each other through Tailscale again")
 
 	var live []cluster.Member
 	for _, m := range others {
-		if !m.Healthy {
+		if !m.Healthy || lost[m.ID] {
 			continue
 		}
 		// Tailscale may lose a router whose daemon is fine and hasn't noticed.
@@ -39,7 +53,9 @@ func (c *Controller) liveMembers(ctx context.Context, members []cluster.Member, 
 		}
 		live = append(live, m)
 	}
-	if me.Healthy {
+	if lost[me.ID] {
+		c.readiness.restart()
+	} else if me.Healthy {
 		live = append(live, me)
 	}
 	return live

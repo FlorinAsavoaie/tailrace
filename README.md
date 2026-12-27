@@ -117,5 +117,8 @@ every non-default setting.
   terminating the next. CloudFormation and Auto Scaling consider an instance ready
   long before that unless told otherwise, with a `CreationPolicy` or a lifecycle
   hook. Replacing all three at once took every zone down for 34 seconds.
+- **Run at least three routers** if you can. With only two, it can take a minute
+  until one notices that the other has lost Tailscale while its machine still
+  runs.
 - **Without DynamoDB** everything stays as it is, but nobody takes over from a
   router that fails.

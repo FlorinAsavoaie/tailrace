@@ -39,6 +39,9 @@ func (r *readiness) update(online, current bool, now time.Time) bool {
 	return ready
 }
 
+// restart makes the time until this router has settled start again.
+func (r *readiness) restart() { r.readySince = time.Time{} }
+
 // settled reports whether a ready router has been so for long enough to replace
 // one that works.
 func (r *readiness) settled(now time.Time) bool { return now.Sub(r.readySince) >= failbackAfter }

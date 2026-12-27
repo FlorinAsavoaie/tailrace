@@ -25,7 +25,9 @@ type sim struct {
 	members map[string]cluster.Member
 	leases  map[string]cluster.Lease
 	storeOK bool
-	split   bool // whether anybody ever advertised halves
+	noPing  bool   // the tailnet doesn't let routers ping each other
+	mute    string // a router that works but doesn't answer pings
+	split   bool   // whether anybody ever advertised halves
 	tables  map[string]*cloud.RouteTable
 	// unserved counts the seconds in which a table's traffic went nowhere.
 	unserved map[string]int
@@ -150,6 +152,11 @@ func (s *sim) sync() {
 func (s *sim) run(d time.Duration) {
 	for end := s.now.Add(d); s.now.Before(end); s.now = s.now.Add(time.Second) {
 		s.sync()
+		for _, r := range s.routers {
+			if r.running {
+				r.reach.Round(s.t.Context())
+			}
+		}
 		for i, id := range slices.Sorted(maps.Keys(s.routers)) {
 			r := s.routers[id]
 			if !r.running || (s.now.Unix()+int64(i))%int64(math.Ceil(r.pace.interval.Seconds())) != 0 {
@@ -225,6 +232,12 @@ func (r *router) Status(context.Context) (tailnet.Status, error) {
 }
 func (r *router) PeerOffline(_ context.Context, addr string) bool {
 	return r.connected && !r.sim.routers[addr].controlOnline()
+}
+func (r *router) Ping(_ context.Context, addr string) error {
+	if p := r.sim.routers[addr]; r.sim.noPing || addr == r.sim.mute || !r.connected || p == nil || !p.connected {
+		return errors.New("no answer")
+	}
+	return nil
 }
 func (r *router) AdvertisedRoutes(context.Context) ([]netip.Prefix, error) { return r.advertised, nil }
 func (r *router) Advertise(_ context.Context, routes []netip.Prefix) error {
@@ -375,6 +388,27 @@ func TestShutdownHandsOver(t *testing.T) {
 	s.wantUnserved(map[string]int{"rtb-a": 2})
 }
 
+func TestCrash(t *testing.T) {
+	s := started(t)
+	secondary := s.leases["rtb-b"].Secondary
+	s.routers["b"].crash()
+	s.run(time.Minute)
+	s.wantLeaders(map[string]string{"rtb-a": "a", "rtb-b": secondary, "rtb-c": "c"})
+	s.wantUnserved(map[string]int{"rtb-b": 8})
+
+	// The stand-in fails as well.
+	s.routers[secondary].crash()
+	s.run(time.Minute)
+	last := "a"
+	if secondary == "a" {
+		last = "c"
+	}
+	s.wantLeaders(map[string]string{"rtb-a": last, "rtb-b": last, "rtb-c": last})
+	s.wantUnserved(map[string]int{"rtb-b": 75, home2(secondary): 75})
+}
+
+func home2(az string) string { return "rtb-" + az }
+
 func TestTailscaleDown(t *testing.T) {
 	s := started(t)
 	c := s.routers["c"]
@@ -390,6 +424,27 @@ func TestTailscaleDown(t *testing.T) {
 	s.run(3 * time.Minute)
 	s.wantLeaders(home)
 	s.wantUnserved(map[string]int{"rtb-c": 2})
+}
+
+func TestAllCutOffFromEachOtherChangesNothing(t *testing.T) {
+	s := started(t)
+	before := maps.Clone(s.leases)
+	s.noPing = true
+	s.run(5 * time.Minute)
+	if !maps.Equal(before, s.leases) {
+		t.Errorf("leases changed from %v to %v", before, s.leases)
+	}
+	s.wantUnserved(nil)
+}
+
+func TestRouterThatNeverAnsweredCounts(t *testing.T) {
+	s := newSim(t)
+	s.mute = "b"
+	for _, az := range []string{"a", "b", "c"} {
+		s.start(az)
+	}
+	s.run(5 * time.Minute)
+	s.wantLeaders(home)
 }
 
 func TestStoreOutageChangesNothing(t *testing.T) {

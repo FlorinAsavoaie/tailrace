@@ -13,6 +13,7 @@ import (
 
 	"github.com/FlorinAsavoaie/tailrace/internal/cloud"
 	"github.com/FlorinAsavoaie/tailrace/internal/cluster"
+	"github.com/FlorinAsavoaie/tailrace/internal/reach"
 	"github.com/FlorinAsavoaie/tailrace/internal/tailnet"
 )
 
@@ -37,6 +38,8 @@ type Tailnet interface {
 	// PeerOffline reports whether the control plane considers the node with
 	// the given address offline.
 	PeerOffline(ctx context.Context, addr string) bool
+	// Ping fails if the node with the given address doesn't answer.
+	Ping(ctx context.Context, addr string) error
 	AdvertisedRoutes(context.Context) ([]netip.Prefix, error)
 	Advertise(context.Context, []netip.Prefix) error
 }
@@ -86,6 +89,7 @@ type Controller struct {
 
 	pace       pacer
 	heartbeats *heartbeats
+	reach      *reach.Tracker
 	// departing are the routers that are handing over.
 	departing map[string]bool
 
@@ -108,6 +112,7 @@ func New(cfg Config, network Network, tn Tailnet, store Store, log *slog.Logger)
 		owned:      map[string]bool{},
 		pace:       newPacer(),
 		heartbeats: newHeartbeats(),
+		reach:      reach.New(tn.Ping),
 		leading:    map[string]bool{},
 	}
 }
@@ -118,6 +123,7 @@ func New(cfg Config, network Network, tn Tailnet, store Store, log *slog.Logger)
 // If handover then returns true, Run hands everything to other routers before
 // it returns. Otherwise everything stays as it is, for the next start.
 func (c *Controller) Run(ctx context.Context, changed chan struct{}, handover func() bool) {
+	go c.reach.Run(ctx, changed)
 	for ctx.Err() == nil {
 		c.tick(ctx, time.Now())
 		select {
@@ -125,7 +131,7 @@ func (c *Controller) Run(ctx context.Context, changed chan struct{}, handover fu
 		case <-changed:
 		case r := <-c.routes.done:
 			c.finishSync(r, time.Now())
-		case <-time.After(c.pace.interval):
+		case <-time.After(c.pace.wait(c.reach.Lost(), time.Now())):
 		}
 	}
 	if handover() {
@@ -233,6 +239,9 @@ func (c *Controller) heartbeat(s snapshot, online bool) cluster.Member {
 		Healthy: online && !c.leaving,
 		Ready:   ready && !c.leaving,
 		Leaving: c.leaving,
+	}
+	if online {
+		me.Unreachable = c.reach.Lost()
 	}
 	for _, id := range c.tableIDs() {
 		// Tailscale decides about all of a table's subnets at once, so if some are
