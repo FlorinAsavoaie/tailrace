@@ -11,8 +11,9 @@ availability zone as the subnets is preferred, and another one takes over if it
 fails. [docs/architecture.md](docs/architecture.md) explains how.
 
 The daemon finds the route tables itself: all those of its VPC that subnets use.
-Only these subnets are advertised. Other routes, such as those to peering
-connections or transit gateways, are not.
+It advertises these subnets, and what the routers reach through a
+[transit gateway](#transit-gateways). Other routes, such as those to peering
+connections, are not advertised.
 
 ## Configuration
 
@@ -47,7 +48,7 @@ All names start with `TAILRACE_`. Lists are separated by commas.
 | `SAME_ZONE_ONLY` | `false` | routers serve only route tables of their own zone, see [below](#operation); must be the same on all routers |
 | `DRY_RUN` | `false` | logs changes instead of making them, and takes no part in elections |
 | `SOCKET` | the platform's | tailscaled's socket |
-| `INSTANCE_ID`, `ZONE`, `NEXT_HOP`, `NETWORK` | from instance metadata | this router; on AWS the next hop, which routes point at, is a network interface ID, and the network a VPC ID |
+| `INSTANCE_ID`, `ZONE`, `NEXT_HOP`, `NETWORK`, `SUBNET` | from instance metadata | this router; on AWS the next hop, which routes point at, is a network interface ID, and the network a VPC ID. If you set both of these, transit gateways are ignored unless you set the subnet too |
 
 The daemon refuses to start with unknown variables of that prefix, so that typos
 don't go unnoticed. The AWS SDK's own variables work as well: `AWS_REGION`
@@ -56,14 +57,15 @@ overrides the region, and hosts without IPv4 internet access need
 
 ## What is advertised
 
-**By default, every subnet of the VPC**, including those with databases. Who may
+**By default, every subnet of the VPC**, including those with databases, and
+everything that the routers reach through a [transit gateway](#transit-gateways). Who may
 use them is up to Tailscale: `autoApprovers` decide which are routed, and the
 access rules who reaches them. The rules of a new tailnet allow everything, so
 review them first.
 
 `INCLUDE_CIDRS` and `EXCLUDE_CIDRS` narrow that down: what is advertised is the
-VPC's subnets, limited to the former if it is set, without the latter. A subnet
-that is only partly selected is split. The lists must be the same on all routers.
+VPC's subnets and the ranges behind transit gateways, limited to the former if it is
+set, without the latter. One that is only partly selected is split. The lists must be the same on all routers.
 They decide what is advertised and are no replacement for access rules.
 
 Subnets in Tailscale's own ranges, which include `100.64.0.0/10`, are never
@@ -82,6 +84,33 @@ router that is gone.
 
 Two groups of routers can share a VPC if they have different `CLUSTER` names and
 their lists don't select subnets of the same route table.
+
+### Transit gateways
+
+Routers also serve other VPCs, and whatever else is attached to a transit gateway,
+if the gateway is attached to their VPC. They advertise the destinations that the
+route table of their own subnet sends to a transit gateway, so there is nothing to
+configure in the daemon. Default routes and routes to prefix lists are ignored.
+
+It needs these static routes, which the daemon doesn't create or check:
+
+| Where | Destination | Target |
+|---|---|---|
+| route table of the routers' subnets | the ranges to reach | the transit gateway |
+| route tables of the other VPCs | `100.64.0.0/10` | the transit gateway |
+| route table of the transit gateway | `100.64.0.0/10` | the attachment of the routers' VPC |
+
+- **All subnets of the attachment in the routers' VPC must use the same route table.**
+  Its leader advertises the ranges, and gets the answers. If they use several, the
+  daemon logs a warning and doesn't advertise the ranges.
+- **All routers need the same routes** to transit gateways.
+- **`autoApprovers`** must cover the ranges, like the VPC's own.
+- **The routers' security group** must allow traffic from the ranges, not only answers.
+  A router that takes over doesn't know the open connections, so they would break.
+- **The servers' security groups** must allow `100.64.0.0/10`.
+- **One router carries all of this traffic.**
+- **With `SAME_ZONE_ONLY`** nobody serves the ranges if the attachment has subnets in
+  several zones.
 
 ## Requirements
 
@@ -107,6 +136,9 @@ their lists don't select subnets of the same route table.
   `ec2:CreateRoute` and `ec2:ReplaceRoute` on the VPC's route tables, which the
   condition key `ec2:Vpc` can express. If you allow fewer, exclude the subnets of
   the others;
+  `ec2:DescribeTransitGatewayVpcAttachments` on `*` if the routers' subnets have
+  routes to a [transit gateway](#transit-gateways). Without it, only the VPC's subnets
+  are advertised;
   `ec2:ModifyNetworkInterfaceAttribute` on the routers' network interfaces, which
   the condition key `ec2:Attribute` can limit to `SourceDestCheck`;
   `dynamodb:DescribeTable`, `Query`, `PutItem` and `DeleteItem` on the DynamoDB table.

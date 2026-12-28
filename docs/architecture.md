@@ -205,6 +205,25 @@ explicit association belong to the main route table. From these it removes
 Propagated routes don't count: a static route to the same destination wins over
 them.
 
+### Behind a transit gateway
+
+Answers from other networks enter the VPC in the subnets that the transit gateway is
+attached to, and follow their route table. So whoever leads that table has to
+advertise the ranges of these networks, and the daemon treats them like subnets of
+the table. Everything else follows from that: the election, the halves, the approval
+and the handover. The routes of the transit gateway and of the other networks never
+change.
+
+- **The ranges** are what the route table of the router's own subnet sends to a
+  transit gateway, as the router can forward to nothing else. The filters apply to
+  them. Default routes are left out, since advertising one makes an exit node.
+- **The table** is that of the attachment's subnets. If they use several, these might
+  have different leaders, but only one router can be primary for a range. So the
+  ranges are left out then, and also if the daemon may not look up the attachment.
+  The VPC's own subnets are served regardless.
+- **Any other error** in looking that up counts like one in reading the route tables:
+  everything stays as it is.
+
 If it finds no route tables at all, it takes that for an error rather than
 withdraw everything.
 

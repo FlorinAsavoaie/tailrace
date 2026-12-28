@@ -39,6 +39,7 @@ type sim struct {
 	unserved map[string]int
 	hookErr  error // what hooks fail with
 	noTables bool  // whether the route tables can't be read
+	remote   cloud.Remote
 }
 
 // As measured with the real thing: the control plane takes this long to notice
@@ -200,16 +201,25 @@ func (s *sim) run(d time.Duration) {
 		}
 		s.sync()
 		for id, t := range s.tables {
-			p := s.primary(t.Subnets[0])
-			if h := s.primary(tailnet.Halves(t.Subnets)[0]); h != nil {
-				p = h // more specific
-			}
-			i := slices.IndexFunc(t.Routes, func(r cloud.Route) bool { return r.Dest == tailnet.IPv4Range() })
-			if p == nil || !p.connected || i < 0 || t.Routes[i].NextHop != "eni-"+p.id {
+			if !s.serves(t, t.Subnets[0]) {
 				s.unserved[id]++
 			}
 		}
+		if len(s.remote.Tables) == 1 && !s.serves(s.tables[s.remote.Tables[0]], s.remote.Ranges[0]) {
+			s.unserved["remote"]++
+		}
 	}
+}
+
+// serves reports whether the router that gets the traffic for p also gets the
+// answers, which go through t.
+func (s *sim) serves(t *cloud.RouteTable, p netip.Prefix) bool {
+	r := s.primary(p)
+	if h := s.primary(tailnet.Halves([]netip.Prefix{p})[0]); h != nil {
+		r = h // more specific
+	}
+	route, ok := t.Route(tailnet.IPv4Range())
+	return r != nil && r.connected && ok && route.NextHop == "eni-"+r.id
 }
 
 func (s *sim) wantLeaders(want map[string]string) {
@@ -320,9 +330,9 @@ func (h hooks) Ready(context.Context) error {
 
 // Network.
 
-func (s *sim) RouteTables(context.Context) ([]cloud.RouteTable, error) {
+func (s *sim) RouteTables(context.Context) ([]cloud.RouteTable, cloud.Remote, error) {
 	if s.noTables {
-		return nil, errors.New("cloud is down")
+		return nil, cloud.Remote{}, errors.New("cloud is down")
 	}
 	var out []cloud.RouteTable
 	for _, t := range s.tables {
@@ -330,7 +340,7 @@ func (s *sim) RouteTables(context.Context) ([]cloud.RouteTable, error) {
 		c.Routes = slices.Clone(t.Routes)
 		out = append(out, c)
 	}
-	return out, nil
+	return out, s.remote, nil
 }
 func (s *sim) SetRoute(_ context.Context, table cloud.RouteTable, dest netip.Prefix, nextHop string) error {
 	t := s.tables[table.ID]

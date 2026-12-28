@@ -39,9 +39,12 @@ type routeSyncer struct {
 }
 
 type syncResult struct {
-	read      bool               // whether the tables could be read
-	tables    []cloud.RouteTable // to serve, with the subnets to advertise
-	conflicts []error            // about tables that can't be served
+	read bool // whether the tables could be read
+	// tables are those to serve, with what to advertise as their subnets. That
+	// includes remote ranges.
+	tables    []cloud.RouteTable
+	conflicts []error // about tables that can't be served
+	remoteErr error   // why remote ranges can't be served
 	changed   bool
 	err       error
 }
@@ -104,12 +107,19 @@ func retryDelay(failures int) time.Duration {
 
 // sync runs in the background, so it must not touch what start and finish do.
 func (r *routeSyncer) sync(ctx context.Context, owned []string) (res syncResult) {
-	tables, err := r.network.RouteTables(ctx)
+	tables, remote, err := r.network.RouteTables(ctx)
 	if err == nil && len(tables) == 0 {
 		err = errors.New("found no route tables") // rather than withdraw everything
 	}
 	if err != nil {
 		return syncResult{err: err}
+	}
+	ranges, err := r.selectRemote(remote.Ranges)
+	if err != nil {
+		return syncResult{err: err}
+	}
+	if len(ranges) > 0 {
+		res.remoteErr = checkRemote(remote)
 	}
 	res.read = true
 	slices.SortFunc(tables, func(a, b cloud.RouteTable) int { return strings.Compare(a.ID, b.ID) })
@@ -118,6 +128,12 @@ func (r *routeSyncer) sync(ctx context.Context, owned []string) (res syncResult)
 		subnets := slices.DeleteFunc(slices.Clone(t.Subnets), func(p netip.Prefix) bool { return !tailnet.Routable(p) })
 		if t.Subnets, err = r.cfg.Filter.Apply(subnets); err != nil {
 			return syncResult{err: err}
+		}
+		if res.remoteErr == nil && slices.Contains(remote.Tables, t.ID) {
+			// Whoever gets the answers has to be the one who advertises them.
+			t.Subnets = append(t.Subnets, ranges...)
+			slices.SortFunc(t.Subnets, netip.Prefix.Compare)
+			t.Subnets = slices.Compact(t.Subnets)
 		}
 		if len(t.Subnets) == 0 {
 			continue
@@ -140,6 +156,29 @@ func (r *routeSyncer) sync(ctx context.Context, owned []string) (res syncResult)
 	}
 	res.err = errors.Join(errs...)
 	return res
+}
+
+// selectRemote returns what to advertise of the ranges beyond the network.
+func (r *routeSyncer) selectRemote(ranges []netip.Prefix) ([]netip.Prefix, error) {
+	return r.cfg.Filter.Apply(slices.DeleteFunc(slices.Clone(ranges), func(p netip.Prefix) bool {
+		// A default route would make this router an exit node.
+		return p.Bits() == 0 || !tailnet.Routable(p)
+	}))
+}
+
+// checkRemote returns an error if there isn't a single route table that all
+// answers go through. Several may have different leaders, but only one router
+// can advertise the ranges.
+func checkRemote(remote cloud.Remote) error {
+	switch {
+	case remote.Err != nil:
+		return remote.Err
+	case len(remote.Tables) == 0:
+		return errors.New("found no attachment to this network")
+	case len(remote.Tables) > 1:
+		return fmt.Errorf("the attachment's subnets use several route tables %v instead of a common one", remote.Tables)
+	}
+	return nil
 }
 
 // conflict returns an error if a table already routes the tailnet to something

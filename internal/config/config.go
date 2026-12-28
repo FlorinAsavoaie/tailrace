@@ -37,8 +37,8 @@ type Config struct {
 	// Destinations (DESTINATIONS) are the routes in the network's route tables
 	// that lead to the tailnet.
 	Destinations []netip.Prefix
-	// Node (INSTANCE_ID, ZONE, NEXT_HOP, NETWORK) overrides what the provider says about
-	// this machine.
+	// Node (INSTANCE_ID, ZONE, NEXT_HOP, NETWORK, SUBNET) overrides what the provider
+	// says about this machine.
 	Node cloud.Node
 	// DynamoDBTable (DYNAMODB_TABLE) is where routers on AWS coordinate.
 	DynamoDBTable string
@@ -86,6 +86,7 @@ func Parse(environ []string) (*Config, error) {
 			Zone:    vars.take("ZONE", ""),
 			NextHop: vars.take("NEXT_HOP", ""),
 			Network: vars.take("NETWORK", ""),
+			Subnet:  vars.take("SUBNET", ""),
 		},
 		DynamoDBTable: vars.take("DYNAMODB_TABLE", ""),
 		LaunchHook:    vars.take("LAUNCH_HOOK", ""),

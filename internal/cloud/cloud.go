@@ -18,6 +18,8 @@ type Node struct {
 	NextHop string
 	// Network is the ID of the network the machine is in, on AWS a VPC.
 	Network string
+	// Subnet is the ID of the subnet the machine is in, or empty if unknown.
+	Subnet string
 }
 
 // RouteTable is a set of routes and the subnets that use it.
@@ -28,6 +30,17 @@ type RouteTable struct {
 	// ones or the provider's subnets don't belong to zones.
 	Zone   string
 	Routes []Route
+}
+
+// Remote is what this router reaches through gateways to other networks that
+// send answers back through route tables of this one, on AWS transit gateways.
+type Remote struct {
+	Ranges []netip.Prefix
+	// Tables are the IDs of the route tables that answers go through.
+	Tables []string
+	// Err is why Tables isn't known, if that is no reason to stop serving the
+	// network's own subnets.
+	Err error
 }
 
 // Route is a static route in a route table.
