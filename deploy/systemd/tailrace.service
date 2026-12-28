@@ -1,13 +1,16 @@
 [Unit]
 Description=Sync cloud route tables with Tailscale subnet routers
-Wants=network-online.target
+# tailscaled isn't enabled by its own package.
+Wants=network-online.target tailscaled.service
 After=network-online.target tailscaled.service
 StartLimitIntervalSec=0
 
 [Service]
 # All of the configuration. cloud-init writes it from the instance's cloud-config.
-EnvironmentFile=/etc/default/tailrace
-ExecStart=/usr/local/bin/tailrace
+EnvironmentFile=-/etc/default/tailrace
+# Skips the start if there is none, as in an image. A wrong one is a failure.
+ExecCondition=/usr/bin/tailrace check-config
+ExecStart=/usr/bin/tailrace
 Restart=always
 RestartSec=5
 # Time to hand over to other routers when the machine shuts down. Because of

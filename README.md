@@ -30,7 +30,8 @@ write_files:
 
 [test/stack.yaml](test/stack.yaml) has a complete cloud-config, which also
 installs Tailscale and the daemon. cloud-init writes files only on an instance's
-first boot, so replace the routers to change something.
+first boot, so replace the routers to change something. `tailrace check-config`
+checks the variables in its environment without doing anything else.
 
 All names start with `TAILRACE_`. Lists are separated by commas.
 
@@ -111,8 +112,9 @@ their lists don't select subnets of the same route table.
   `dynamodb:DescribeTable`, `Query`, `PutItem` and `DeleteItem` on the DynamoDB table.
   With `LAUNCH_HOOK`, also `autoscaling:DescribeAutoScalingInstances` on `*` and
   `autoscaling:CompleteLifecycleAction` on the Auto Scaling group.
-- **Instance:** IP forwarding enabled. The daemon turns off the source/destination
-  check itself, and takes no lead until that has worked.
+- **Instance:** IP forwarding enabled, which the package does for IPv4. The daemon
+  turns off the source/destination check itself, and takes no lead until that has
+  worked.
 - **DNS:** `tailscale set --accept-dns=false`. Otherwise the router's DNS goes
   through tailscaled, and the daemon can't reach AWS while that is down.
 - **CloudFormation and Terraform:** don't declare the tailnet routes. The daemon
@@ -147,18 +149,32 @@ a router with its Tailscale state in memory logs in again after a reboot.
 
 ## Installing
 
-Download the binary for your architecture and `tailrace.service` from the
-[latest release](https://github.com/FlorinAsavoaie/tailrace/releases/latest), and
-check that they were built from this repository:
+On Amazon Linux 2023, install the package of the
+[latest release](https://github.com/FlorinAsavoaie/tailrace/releases/latest). It
+requires Tailscale, so add its repository first:
 
 ```sh
-gh attestation verify tailrace-linux-arm64 --repo FlorinAsavoaie/tailrace
-gh attestation verify tailrace.service --repo FlorinAsavoaie/tailrace
+sudo dnf install -y 'dnf-command(config-manager)'
+sudo dnf config-manager --add-repo \
+  https://pkgs.tailscale.com/stable/amazon-linux/2023/tailscale.repo
+sudo dnf install -y "https://github.com/FlorinAsavoaie/tailrace/releases/latest/download/tailrace.amzn2023.$(uname -m).rpm"
 ```
 
-Or build it yourself with `make build`, which writes to `dist`. Install the
-binary as `/usr/local/bin/tailrace` along with
-[the systemd unit](deploy/systemd/tailrace.service).
+The package also enables IPv4 forwarding and the service, which starts tailscaled
+as well. Without [configuration](#configuration) the daemon doesn't run, so the
+package can be part of an image. Otherwise start it with
+`systemctl start tailrace`, or reboot.
+
+The package isn't signed yet. To check that it was built from this repository,
+download it and run
+
+```sh
+gh attestation verify tailrace.amzn2023.aarch64.rpm --repo FlorinAsavoaie/tailrace
+```
+
+For other distributions, the releases contain the bare binaries. Install one as
+`/usr/bin/tailrace` along with [the systemd unit](deploy/systemd/tailrace.service),
+and enable IP forwarding.
 
 The daemon owns the list of advertised routes and removes everything else from
 it, except exit node routes. Because it changes tailscaled's preferences, later
