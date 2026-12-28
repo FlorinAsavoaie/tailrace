@@ -149,23 +149,26 @@ a router with its Tailscale state in memory logs in again after a reboot.
 
 ## Installing
 
-On Amazon Linux 2023, install the package of the
-[latest release](https://github.com/FlorinAsavoaie/tailrace/releases/latest). It
-requires Tailscale, so add its repository first:
+On Amazon Linux 2023, add the package repository, which also brings that of
+Tailscale, and install the package:
 
 ```sh
 sudo dnf install -y 'dnf-command(config-manager)'
 sudo dnf config-manager --add-repo \
-  https://pkgs.tailscale.com/stable/amazon-linux/2023/tailscale.repo
-sudo dnf install -y "https://github.com/FlorinAsavoaie/tailrace/releases/latest/download/tailrace.amzn2023.$(uname -m).rpm"
+  https://rpm.easyhacks.net/tailrace/amzn2023/tailrace.repo
+sudo dnf install -y tailrace
 ```
+
+`dnf upgrade` then installs new versions as well. For release candidates, add
+`--enablerepo=tailrace-rc`. The packages themselves come from the
+[releases](https://github.com/FlorinAsavoaie/tailrace/releases).
 
 The package also enables IPv4 forwarding and the service, which starts tailscaled
 as well. Without [configuration](#configuration) the daemon doesn't run, so the
 package can be part of an image. Otherwise start it with
 `systemctl start tailrace`, or reboot.
 
-The package isn't signed yet. To check that it was built from this repository,
+Neither the package nor the repository is signed yet. To check that it was built from this repository,
 download it and run
 
 ```sh

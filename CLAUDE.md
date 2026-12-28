@@ -63,6 +63,32 @@ skip it as long as nothing is configured. Its exit codes are those that
 `ExecCondition=` expects. An existing `/etc/default/tailrace`, such as from
 cloud-init, is kept.
 
+## The package repository
+
+[repository.yml](.github/workflows/repository.yml) publishes dnf repositories on
+GitHub Pages, one with the releases and one with the prereleases. They contain only
+metadata, which refers to the packages on GitHub. Each run builds them anew from all
+releases. The release workflow starts it, and so does whatever people do to releases,
+such as deleting one. To start it by hand:
+
+```sh
+gh workflow run repository.yml --ref main
+```
+
+The settings under Pages need GitHub Actions as the source, and no custom domain.
+`rpm.easyhacks.net` is that of the repository `FlorinAsavoaie.github.io`, which makes
+GitHub serve the Pages of each other repository below it, these at
+<https://rpm.easyhacks.net/tailrace/>. README.md repeats the URL, and so do the
+`.repo` files that users have installed, so it shouldn't change.
+
+The domain has to be a CNAME of `florinasavoaie.github.io`, not A records. That also
+brings the CAA records that allow GitHub's certificate, which those of
+`easyhacks.net` don't.
+
+To support another distribution, build a package for it named
+`tailrace.<distribution>.<architecture>.rpm`, and add
+`deploy/rpm/repository/<distribution>.repo`.
+
 ## How the code is organized
 
 | Package | |
