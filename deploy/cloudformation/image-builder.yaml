@@ -15,13 +15,7 @@ Parameters:
   ReleaseTag:
     Type: String
     AllowedPattern: ^v[0-9][0-9A-Za-z.-]*$
-    Description: The tailrace release on GitHub to install, such as v1.2.3.
-  ChecksumsSha256:
-    Type: String
-    AllowedPattern: ^[0-9a-f]{64}$
-    Description: >-
-      SHA-256 of that release's SHA256SUMS, which in turn vouches for the other
-      files.
+    Description: The tailrace release to install, such as v1.2.3 or v1.2.3-rc.1.
   MarketplaceAccess:
     Type: String
     AllowedValues: ["true", "false"]
@@ -59,57 +53,36 @@ Resources:
           phases:
             - name: build
               steps:
-                # AWS Marketplace replaces these with copies of its own, so the URLs
-                # can't depend on the architecture.
-                - name: Download
-                  action: WebDownload
-                  maxAttempts: 3
-                  inputs:
-                    - source: https://github.com/FlorinAsavoaie/tailrace/releases/download/${ReleaseTag}/SHA256SUMS
-                      destination: /var/tmp/tailrace/SHA256SUMS
-                      checksum: "${ChecksumsSha256}"
-                      algorithm: SHA256
-                    - source: https://github.com/FlorinAsavoaie/tailrace/releases/download/${ReleaseTag}/tailrace.amzn2023.x86_64.rpm
-                      destination: /var/tmp/tailrace/tailrace.amzn2023.x86_64.rpm
-                    - source: https://github.com/FlorinAsavoaie/tailrace/releases/download/${ReleaseTag}/tailrace.amzn2023.aarch64.rpm
-                      destination: /var/tmp/tailrace/tailrace.amzn2023.aarch64.rpm
                 - name: Install
                   action: ExecuteBash
                   inputs:
                     commands:
                       - |
                         set -euo pipefail
-                        cd /var/tmp/tailrace
-                        package="tailrace.amzn2023.$(uname -m).rpm"
-                        # Fails as well if the package isn't listed.
-                        grep -F "  $package" SHA256SUMS | sha256sum --check --strict -
+                        # RPM writes prereleases with a tilde.
+                        version=$(sed 's/^v//; s/-/~/' <<<"${ReleaseTag}")
                         # Minimal images don't have it, and get rid of it again below.
                         had_config_manager=true
                         if ! rpm --quiet -q --whatprovides 'dnf-command(config-manager)'; then
                           had_config_manager=false
                           dnf install -y 'dnf-command(config-manager)'
                         fi
-                        # The package requires Tailscale, which comes from there.
-                        if ! rpm --quiet -q tailscale; then
-                          dnf config-manager --add-repo https://pkgs.tailscale.com/stable/amazon-linux/2023/tailscale.repo
-                        fi
-                        dnf install -y "./$package"
-                        # New versions come with new images. Without the repository,
+                        # tailrace requires Tailscale.
+                        dnf config-manager --add-repo https://pkgs.tailscale.com/stable/amazon-linux/2023/tailscale.repo
+                        dnf config-manager --add-repo https://rpm.easyhacks.net/tailrace/amzn2023/tailrace.repo
+                        # Prereleases have a repository of their own.
+                        channel=tailrace
+                        case "${ReleaseTag}" in *-*) channel=tailrace-rc ;; esac
+                        dnf install -y --enablerepo="$channel" "tailrace-$version"
+                        # New versions come with new images. Without the repositories,
                         # neither dnf nor Tailscale's auto-update can install them.
-                        if [ -f /etc/yum.repos.d/tailscale.repo ]; then
-                          dnf config-manager --set-disabled tailscale-stable
-                        fi
+                        dnf config-manager --set-disabled tailrace tailscale-stable
                         if [ "$had_config_manager" = false ]; then
                           dnf remove -y 'dnf-command(config-manager)'
                         fi
                         # Routers with the same state would be the same node to Tailscale.
                         systemctl stop tailscaled
                         rm -rf /var/lib/tailscale/*
-                - name: CleanUp
-                  action: DeleteFolder
-                  inputs:
-                    - path: /var/tmp/tailrace
-                      force: true
             - name: validate
               steps:
                 - name: Installed
@@ -121,8 +94,8 @@ Resources:
                         tailscale version
                         systemctl is-enabled tailrace
                         repos=$(dnf -q repolist --enabled)
-                        if grep -q tailscale <<<"$repos"; then
-                          echo "the Tailscale repository is still enabled" >&2
+                        if grep -E 'tailrace|tailscale' <<<"$repos"; then
+                          echo "these repositories are still enabled" >&2
                           exit 1
                         fi
                         TAILRACE_DYNAMODB_TABLE=x tailrace check-config
@@ -205,7 +178,7 @@ Resources:
       ImageRecipeArn: {Ref: RecipeX86}
       InfrastructureConfigurationArn: {Ref: Infrastructure}
 
-  # AWS Marketplace copies the downloads itself, and those are public.
+  # AWS Marketplace reads the component with it.
   MarketplaceRole:
     Type: AWS::IAM::Role
     Condition: HasMarketplaceAccess
