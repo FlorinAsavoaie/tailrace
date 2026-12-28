@@ -1,0 +1,239 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  An EC2 Image Builder component that installs tailrace and Tailscale, and
+  pipelines to test it with. To publish the component on AWS Marketplace, the
+  stack has to be in us-east-1.
+
+Parameters:
+  ComponentVersion:
+    Type: String
+    AllowedPattern: ^[0-9]+\.[0-9]+\.[0-9]+$
+    Description: >-
+      Version of the component. Raise it with every change to the component,
+      including the other parameters, because AWS Marketplace only takes the
+      first build of a version.
+  ReleaseTag:
+    Type: String
+    AllowedPattern: ^v[0-9][0-9A-Za-z.-]*$
+    Description: The tailrace release on GitHub to install, such as v1.2.3.
+  ChecksumsSha256:
+    Type: String
+    AllowedPattern: ^[0-9a-f]{64}$
+    Description: >-
+      SHA-256 of that release's SHA256SUMS, which in turn vouches for the other
+      files.
+  MarketplaceAccess:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "false"
+    Description: Whether to create the role with which AWS Marketplace reads the component.
+
+Conditions:
+  HasMarketplaceAccess:
+    Fn::Equals: [{Ref: MarketplaceAccess}, "true"]
+
+Resources:
+  Component:
+    Type: AWS::ImageBuilder::Component
+    # Recipes, and AWS Marketplace, may still use old versions.
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      Name: tailrace
+      Version: {Ref: ComponentVersion}
+      Platform: Linux
+      # AWS Marketplace tests all of these.
+      SupportedOsVersions: [Amazon Linux 2023]
+      # AWS Marketplace wants to read about architectures and dependencies here.
+      Description:
+        Fn::Sub: >-
+          Installs tailrace ${ReleaseTag}, which lets several Tailscale subnet
+          routers share the route tables of a VPC and stand in for each other.
+          Supports x86_64 and arm64. Also installs its dependency Tailscale from
+          pkgs.tailscale.com, unless present, and enables IPv4 forwarding.
+      Data:
+        Fn::Sub: |
+          name: tailrace
+          description: Installs tailrace and Tailscale.
+          schemaVersion: 1.0
+          phases:
+            - name: build
+              steps:
+                # AWS Marketplace replaces these with copies of its own, so the URLs
+                # can't depend on the architecture.
+                - name: Download
+                  action: WebDownload
+                  maxAttempts: 3
+                  inputs:
+                    - source: https://github.com/FlorinAsavoaie/tailrace/releases/download/${ReleaseTag}/SHA256SUMS
+                      destination: /var/tmp/tailrace/SHA256SUMS
+                      checksum: "${ChecksumsSha256}"
+                      algorithm: SHA256
+                    - source: https://github.com/FlorinAsavoaie/tailrace/releases/download/${ReleaseTag}/tailrace.amzn2023.x86_64.rpm
+                      destination: /var/tmp/tailrace/tailrace.amzn2023.x86_64.rpm
+                    - source: https://github.com/FlorinAsavoaie/tailrace/releases/download/${ReleaseTag}/tailrace.amzn2023.aarch64.rpm
+                      destination: /var/tmp/tailrace/tailrace.amzn2023.aarch64.rpm
+                - name: Install
+                  action: ExecuteBash
+                  inputs:
+                    commands:
+                      - |
+                        set -euo pipefail
+                        cd /var/tmp/tailrace
+                        package="tailrace.amzn2023.$(uname -m).rpm"
+                        # Fails as well if the package isn't listed.
+                        grep -F "  $package" SHA256SUMS | sha256sum --check --strict -
+                        # Minimal images don't have it, and get rid of it again below.
+                        had_config_manager=true
+                        if ! rpm --quiet -q --whatprovides 'dnf-command(config-manager)'; then
+                          had_config_manager=false
+                          dnf install -y 'dnf-command(config-manager)'
+                        fi
+                        # The package requires Tailscale, which comes from there.
+                        if ! rpm --quiet -q tailscale; then
+                          dnf config-manager --add-repo https://pkgs.tailscale.com/stable/amazon-linux/2023/tailscale.repo
+                        fi
+                        dnf install -y "./$package"
+                        # New versions come with new images. Without the repository,
+                        # neither dnf nor Tailscale's auto-update can install them.
+                        if [ -f /etc/yum.repos.d/tailscale.repo ]; then
+                          dnf config-manager --set-disabled tailscale-stable
+                        fi
+                        if [ "$had_config_manager" = false ]; then
+                          dnf remove -y 'dnf-command(config-manager)'
+                        fi
+                        # Routers with the same state would be the same node to Tailscale.
+                        systemctl stop tailscaled
+                        rm -rf /var/lib/tailscale/*
+                - name: CleanUp
+                  action: DeleteFolder
+                  inputs:
+                    - path: /var/tmp/tailrace
+                      force: true
+            - name: validate
+              steps:
+                - name: Installed
+                  action: ExecuteBash
+                  inputs:
+                    commands:
+                      - |
+                        set -euo pipefail
+                        tailscale version
+                        systemctl is-enabled tailrace
+                        repos=$(dnf -q repolist --enabled)
+                        if grep -q tailscale <<<"$repos"; then
+                          echo "the Tailscale repository is still enabled" >&2
+                          exit 1
+                        fi
+                        TAILRACE_DYNAMODB_TABLE=x tailrace check-config
+            - name: test
+              steps:
+                - name: Booted
+                  action: ExecuteBash
+                  inputs:
+                    commands:
+                      - |
+                        set -euo pipefail
+                        # Not configured, so it must neither run nor have failed. It
+                        # starts tailscaled nevertheless.
+                        systemctl start tailrace
+                        test "$(systemctl show -P Result tailrace)" = exec-condition
+                        test "$(systemctl show -P ActiveState tailrace)" = inactive
+                        systemctl is-active tailscaled
+                        test "$(sysctl -n net.ipv4.ip_forward)" = 1
+
+  # Everything below only tests the component. The pipelines have no schedule, so
+  # they cost nothing until somebody starts them. The AMIs they make stay.
+  BuilderRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - Fn::Sub: arn:${AWS::Partition}:iam::aws:policy/EC2InstanceProfileForImageBuilder
+        - Fn::Sub: arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+  BuilderInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [{Ref: BuilderRole}]
+  # Builds in the default VPC.
+  Infrastructure:
+    Type: AWS::ImageBuilder::InfrastructureConfiguration
+    Properties:
+      Name: {Ref: AWS::StackName}
+      InstanceProfileName: {Ref: BuilderInstanceProfile}
+      InstanceMetadataOptions: {HttpTokens: required}
+      TerminateInstanceOnFailure: true
+
+  RecipeArm64:
+    Type: AWS::ImageBuilder::ImageRecipe
+    Properties:
+      Name:
+        Fn::Sub: "${AWS::StackName}-arm64"
+      Version: {Ref: ComponentVersion}
+      ParentImage:
+        Fn::Sub: arn:${AWS::Partition}:imagebuilder:${AWS::Region}:aws:image/amazon-linux-2023-arm64/x.x.x
+      Components:
+        - ComponentArn: {Ref: Component}
+  PipelineArm64:
+    Type: AWS::ImageBuilder::ImagePipeline
+    Properties:
+      Name:
+        Fn::Sub: "${AWS::StackName}-arm64"
+      ImageRecipeArn: {Ref: RecipeArm64}
+      InfrastructureConfigurationArn: {Ref: Infrastructure}
+
+  RecipeX86:
+    Type: AWS::ImageBuilder::ImageRecipe
+    Properties:
+      Name:
+        Fn::Sub: "${AWS::StackName}-x86"
+      Version: {Ref: ComponentVersion}
+      ParentImage:
+        Fn::Sub: arn:${AWS::Partition}:imagebuilder:${AWS::Region}:aws:image/amazon-linux-2023-x86/x.x.x
+      Components:
+        - ComponentArn: {Ref: Component}
+  PipelineX86:
+    Type: AWS::ImageBuilder::ImagePipeline
+    Properties:
+      Name:
+        Fn::Sub: "${AWS::StackName}-x86"
+      ImageRecipeArn: {Ref: RecipeX86}
+      InfrastructureConfigurationArn: {Ref: Infrastructure}
+
+  # AWS Marketplace copies the downloads itself, and those are public.
+  MarketplaceRole:
+    Type: AWS::IAM::Role
+    Condition: HasMarketplaceAccess
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: assets.marketplace.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: mp_ib_ingest
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: imagebuilder:GetComponent
+                Resource:
+                  Fn::Sub: arn:${AWS::Partition}:imagebuilder:${AWS::Region}:${AWS::AccountId}:component/tailrace/*
+
+Outputs:
+  ComponentArn:
+    Description: What to add to a recipe, or to a product on AWS Marketplace
+    Value: {Ref: Component}
+  PipelineArm64Arn: {Value: {Ref: PipelineArm64}}
+  PipelineX86Arn: {Value: {Ref: PipelineX86}}
+  MarketplaceRoleArn:
+    Condition: HasMarketplaceAccess
+    Description: The access role that AWS Marketplace asks for
+    Value:
+      Fn::GetAtt: [MarketplaceRole, Arn]
