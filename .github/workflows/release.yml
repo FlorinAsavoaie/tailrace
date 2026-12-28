@@ -1,13 +1,17 @@
 name: Release
 
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Such as v1.2.3, or v1.2.3-rc.1 for a prerelease
+        required: true
+        type: string
 
 permissions: {}
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.version }}
   cancel-in-progress: false
 
 jobs:
@@ -21,15 +25,32 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
-      - name: Only release what is on main
-        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - name: Check the version
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::Only main can be released"
+            exit 1
+          fi
+          if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Not a version like v1.2.3 or v1.2.3-rc.1"
+            exit 1
+          fi
+          # The release would be of the existing tag, not of what is built here.
+          tags=$(git ls-remote --tags origin "refs/tags/$VERSION")
+          if [[ -n "$tags" ]]; then
+            echo "::error::$VERSION exists already"
+            exit 1
+          fi
+        env:
+          VERSION: ${{ inputs.version }}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           # Other workflows can write to the cache.
           cache: false
-      - run: make rpm VERSION="${GITHUB_REF_NAME#v}"
+      - run: make rpm VERSION="${VERSION#v}"
+        env:
+          VERSION: ${{ inputs.version }}
       - name: Add checksums
         run: |
           cd dist
@@ -64,9 +85,11 @@ jobs:
       - name: Create the release
         run: |
           flags=()
-          if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease); fi
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "${flags[@]}" dist/*
+          if [[ "$VERSION" == *-* ]]; then flags+=(--prerelease); fi
+          # Creates the tag as well.
+          gh release create "$VERSION" --target "$GITHUB_SHA" --generate-notes "${flags[@]}" dist/*
         env:
+          VERSION: ${{ inputs.version }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
 
