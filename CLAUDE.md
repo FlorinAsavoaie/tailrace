@@ -94,15 +94,14 @@ To support another distribution, build a package for it named
 ## Image Builder component
 
 [deploy/cloudformation/image-builder.yaml](deploy/cloudformation/image-builder.yaml)
-creates an EC2 Image Builder component that installs a release from GitHub, and a
-pipeline per architecture to test it. It needs a release, and a prerelease will do:
+creates an EC2 Image Builder component that installs a release from the
+[package repository](#the-package-repository), and a pipeline per architecture to
+test it. It needs a release that is in there, and a prerelease will do:
 
 ```sh
-tag=v1.2.3
-sum=$(gh release download $tag --pattern SHA256SUMS --output - | shasum -a 256 | cut -d' ' -f1)
 aws cloudformation deploy --region us-east-1 --stack-name tailrace-image-builder \
   --template-file deploy/cloudformation/image-builder.yaml --capabilities CAPABILITY_IAM \
-  --parameter-overrides ComponentVersion=1.2.3 ReleaseTag=$tag ChecksumsSha256=$sum
+  --parameter-overrides ComponentVersion=1.2.3 ReleaseTag=v1.2.3
 ```
 
 Then start both pipelines, whose ARNs are outputs of the stack. Delete the AMIs
@@ -113,9 +112,10 @@ What AWS Marketplace demands, and the template relies on:
 - The component must be in us-east-1, and have build version 1. So raise
   `ComponentVersion` with every change to the component, also when tailrace itself
   hasn't changed.
-- It replaces the sources of `WebDownload` with copies of its own. They can't
-  depend on anything known only during the build.
 - It assumes a role to read the component, which `MarketplaceAccess=true` creates.
+
+The component installs exactly that version, but from our repository each time. So
+images can only be built while `rpm.easyhacks.net` works and the release exists.
 
 Old versions of the component are kept when the stack moves on or is deleted.
 
