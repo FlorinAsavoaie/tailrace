@@ -133,10 +133,53 @@ Resources:
     Type: AWS::IAM::InstanceProfile
     Properties:
       Roles: [{Ref: BuilderRole}]
-  # Builds in the default VPC.
+  # Not every account has a default VPC to build in.
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/24
+      Tags: [{Key: Name, Value: {Ref: AWS::StackName}}]
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: {Ref: Vpc}
+      InternetGatewayId: {Ref: InternetGateway}
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: {Ref: Vpc}
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: {Ref: RouteTable}
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: {Ref: InternetGateway}
+  Subnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: {Ref: Vpc}
+      CidrBlock: 10.0.0.0/24
+      MapPublicIpOnLaunch: true
+  SubnetRouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: {Ref: Subnet}
+      RouteTableId: {Ref: RouteTable}
+  # Without any inbound rules. Image Builder talks to its instances through SSM.
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Builds and tests images
+      VpcId: {Ref: Vpc}
   Infrastructure:
     Type: AWS::ImageBuilder::InfrastructureConfiguration
+    DependsOn: [DefaultRoute, SubnetRouteTable]
     Properties:
+      SubnetId: {Ref: Subnet}
+      SecurityGroupIds: [{Ref: SecurityGroup}]
       Name: {Ref: AWS::StackName}
       InstanceProfileName: {Ref: BuilderInstanceProfile}
       InstanceMetadataOptions: {HttpTokens: required}
