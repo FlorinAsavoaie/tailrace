@@ -26,7 +26,8 @@ func TestRouteTables(t *testing.T) {
 		}
 		return *id
 	}
-	one := table(subnet("10.0.1.0/24", "eu-central-1a"), subnet("10.0.2.0/24", "eu-central-1a"))
+	routers := subnet("10.0.1.0/24", "eu-central-1a")
+	one := table(routers, subnet("10.0.2.0/24", "eu-central-1a"))
 	mixed := table(subnet("10.0.3.0/24", "eu-central-1a"), subnet("10.0.4.0/24", "eu-central-1b"))
 	subnet("10.0.5.0/24", "eu-central-1c") // uses the main table
 	tables := awstest.Must(client.DescribeRouteTables(ctx, &ec2.DescribeRouteTablesInput{}))(t).RouteTables
@@ -37,7 +38,7 @@ func TestRouteTables(t *testing.T) {
 		}
 	}
 
-	n := NewNetwork(client, vpc)
+	n := NewNetwork(client, cloud.Node{Network: vpc, Subnet: routers})
 	last := subnet("10.0.6.0/24", "eu-central-1c")
 	newENI := func() string {
 		return *awstest.Must(client.CreateNetworkInterface(ctx, &ec2.CreateNetworkInterfaceInput{SubnetId: &last}))(t).NetworkInterface.NetworkInterfaceId
@@ -46,7 +47,8 @@ func TestRouteTables(t *testing.T) {
 	dest := netip.MustParsePrefix("100.64.0.0/10")
 	unused := table()
 	find := func(id string) cloud.RouteTable {
-		for _, rt := range awstest.Must(n.RouteTables(ctx))(t) {
+		tables, _, err := n.RouteTables(ctx)
+		for _, rt := range awstest.Must(tables, err)(t) {
 			if rt.ID == id {
 				return rt
 			}
@@ -61,8 +63,12 @@ func TestRouteTables(t *testing.T) {
 		}
 	}
 	got := map[string]cloud.RouteTable{}
-	for _, rt := range awstest.Must(n.RouteTables(ctx))(t) {
+	found, remote, err := n.RouteTables(ctx)
+	for _, rt := range awstest.Must(found, err)(t) {
 		got[rt.ID] = rt
+	}
+	if len(remote.Ranges) != 0 || remote.Err != nil {
+		t.Errorf("remote = %+v without a transit gateway", remote)
 	}
 	if len(got) != 3 || got[unused].ID != "" {
 		t.Errorf("got %d tables, want only the 3 of this VPC that subnets use", len(got))

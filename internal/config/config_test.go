@@ -38,6 +38,7 @@ func TestParseEverything(t *testing.T) {
 		"TAILRACE_LAUNCH_HOOK=ready",
 		"TAILRACE_INCLUDE_CIDRS=10.0.0.0/8",
 		"TAILRACE_NETWORK=vpc-1",
+		"TAILRACE_SUBNET=subnet-1",
 		"TAILRACE_DESTINATIONS=100.64.0.0/10,fd7a:115c:a1e0::/48",
 		"TAILRACE_INSTANCE_ID=i-1",
 		"TAILRACE_ZONE=eu-central-1a",
@@ -52,7 +53,7 @@ func TestParseEverything(t *testing.T) {
 	want := &Config{
 		Provider: AWS, Cluster: "blue", DynamoDBTable: "x", LaunchHook: "ready", IncludeCIDRs: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
 		Destinations: []netip.Prefix{netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("fd7a:115c:a1e0::/48")},
-		Node:         cloud.Node{ID: "i-1", Zone: "eu-central-1a", NextHop: "eni-1", Network: "vpc-1"},
+		Node:         cloud.Node{ID: "i-1", Zone: "eu-central-1a", NextHop: "eni-1", Network: "vpc-1", Subnet: "subnet-1"},
 		Socket:       "/run/ts.sock", SameZoneOnly: true, DryRun: true,
 	}
 	if !reflect.DeepEqual(got, want) {

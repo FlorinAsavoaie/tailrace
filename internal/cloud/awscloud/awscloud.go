@@ -45,7 +45,7 @@ func DescribeNode(ctx context.Context, cfg aws.Config, node cloud.Node) (cloud.N
 		return cloud.Node{}, err
 	}
 	if node.NextHop != "" && node.Network != "" {
-		return node, nil
+		return node, nil // may be no instance at all, so do without the subnet
 	}
 	var mac string
 	if err := fill(&mac, "mac"); err != nil {
@@ -55,6 +55,9 @@ func DescribeNode(ctx context.Context, cfg aws.Config, node cloud.Node) (cloud.N
 		return cloud.Node{}, err
 	}
 	if err := fill(&node.Network, "network/interfaces/macs/"+mac+"/vpc-id"); err != nil {
+		return cloud.Node{}, err
+	}
+	if err := fill(&node.Subnet, "network/interfaces/macs/"+mac+"/subnet-id"); err != nil {
 		return cloud.Node{}, err
 	}
 	return node, nil

@@ -2,44 +2,62 @@ package awscloud
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/aws/smithy-go"
 
 	"github.com/FlorinAsavoaie/tailrace/internal/cloud"
 )
 
 // Network gives access to the route tables of a VPC.
 type Network struct {
-	client *ec2.Client
+	client ec2API
 	vpc    string
+	subnet string
 }
 
-// NewNetwork returns the Network of the VPC with the given ID.
-func NewNetwork(client *ec2.Client, vpc string) *Network { return &Network{client: client, vpc: vpc} }
+type ec2API interface {
+	ec2.DescribeRouteTablesAPIClient
+	ec2.DescribeSubnetsAPIClient
+	ec2.DescribeTransitGatewayVpcAttachmentsAPIClient
+	CreateRoute(context.Context, *ec2.CreateRouteInput, ...func(*ec2.Options)) (*ec2.CreateRouteOutput, error)
+	ReplaceRoute(context.Context, *ec2.ReplaceRouteInput, ...func(*ec2.Options)) (*ec2.ReplaceRouteOutput, error)
+}
 
-// RouteTables returns the VPC's route tables that are used by subnets.
-func (n *Network) RouteTables(ctx context.Context) ([]cloud.RouteTable, error) {
+// NewNetwork returns the Network of the VPC that the given node is in.
+func NewNetwork(client ec2API, node cloud.Node) *Network {
+	return &Network{client: client, vpc: node.Network, subnet: node.Subnet}
+}
+
+// RouteTables returns the VPC's route tables that are used by subnets, and what
+// the node reaches through transit gateways.
+func (n *Network) RouteTables(ctx context.Context) ([]cloud.RouteTable, cloud.Remote, error) {
 	tables, err := n.describeRouteTables(ctx)
 	if err != nil {
-		return nil, err
+		return nil, cloud.Remote{}, err
 	}
 	subnets, err := n.describeSubnets(ctx)
 	if err != nil {
-		return nil, err
+		return nil, cloud.Remote{}, err
 	}
-	explicit := associations(tables)
+	remote, err := n.remote(ctx, tables)
+	if err != nil {
+		return nil, cloud.Remote{}, err
+	}
+	tableOf := associations(tables)
 	var out []cloud.RouteTable
 	for _, t := range tables {
 		rt := cloud.RouteTable{ID: aws.ToString(t.RouteTableId), Routes: staticRoutes(t)}
 		zones := map[string]bool{}
 		for _, s := range subnets {
-			// Subnets without a route table of their own use the VPC's main one.
-			table, ok := explicit[aws.ToString(s.SubnetId)]
-			if table != rt.ID && (ok || !isMain(t)) {
+			if tableOf(aws.ToString(s.SubnetId)) != rt.ID {
 				continue
 			}
 			rt.Zone = aws.ToString(s.AvailabilityZone)
@@ -55,7 +73,62 @@ func (n *Network) RouteTables(ctx context.Context) ([]cloud.RouteTable, error) {
 		slices.SortFunc(rt.Subnets, netip.Prefix.Compare)
 		out = append(out, rt)
 	}
-	return out, nil
+	return out, remote, nil
+}
+
+// remote returns what the route table of the node's own subnet sends to transit
+// gateways, as the node can forward to nothing else. Answers enter the VPC in
+// the subnets that the gateways are attached to, and follow their route tables.
+func (n *Network) remote(ctx context.Context, tables []types.RouteTable) (cloud.Remote, error) {
+	if n.subnet == "" {
+		return cloud.Remote{}, nil
+	}
+	tableOf := associations(tables)
+	var remote cloud.Remote
+	gateways := map[string]bool{}
+	for _, t := range tables {
+		if aws.ToString(t.RouteTableId) != tableOf(n.subnet) {
+			continue
+		}
+		for _, r := range t.Routes {
+			dest, ok := destination(r)
+			if !ok || r.TransitGatewayId == nil || r.State == types.RouteStateBlackhole {
+				continue
+			}
+			remote.Ranges = append(remote.Ranges, dest)
+			gateways[*r.TransitGatewayId] = true
+		}
+	}
+	if len(gateways) == 0 {
+		return cloud.Remote{}, nil // and needs no permission to look for attachments
+	}
+
+	attached := map[string]bool{}
+	pages := ec2.NewDescribeTransitGatewayVpcAttachmentsPaginator(n.client, &ec2.DescribeTransitGatewayVpcAttachmentsInput{
+		Filters: append(n.inVPC(),
+			types.Filter{Name: aws.String("transit-gateway-id"), Values: slices.Sorted(maps.Keys(gateways))},
+			types.Filter{Name: aws.String("state"), Values: []string{
+				string(types.TransitGatewayAttachmentStateAvailable), string(types.TransitGatewayAttachmentStateModifying),
+			}}),
+	})
+	for pages.HasMorePages() {
+		page, err := pages.NextPage(ctx)
+		if apiErr, ok := errors.AsType[smithy.APIError](err); ok && apiErr.ErrorCode() == "UnauthorizedOperation" {
+			// Routers from before this was needed must go on serving the VPC.
+			remote.Err = errors.New("no permission for ec2:DescribeTransitGatewayVpcAttachments")
+			return remote, nil
+		}
+		if err != nil {
+			return cloud.Remote{}, fmt.Errorf("looking up transit gateway attachments: %w", err)
+		}
+		for _, a := range page.TransitGatewayVpcAttachments {
+			for _, s := range a.SubnetIds {
+				attached[tableOf(s)] = true
+			}
+		}
+	}
+	remote.Tables = slices.Sorted(maps.Keys(attached))
+	return remote, nil
 }
 
 func (n *Network) describeSubnets(ctx context.Context) ([]types.Subnet, error) {
@@ -88,17 +161,27 @@ func (n *Network) inVPC() []types.Filter {
 	return []types.Filter{{Name: aws.String("vpc-id"), Values: []string{n.vpc}}}
 }
 
-// associations maps subnets to the route table explicitly assigned to them.
-func associations(tables []types.RouteTable) map[string]string {
+// associations returns a function that returns the ID of the route table that
+// the subnet with a given ID uses.
+func associations(tables []types.RouteTable) func(subnet string) string {
 	m := map[string]string{}
+	main := ""
 	for _, t := range tables {
+		if isMain(t) {
+			main = aws.ToString(t.RouteTableId)
+		}
 		for _, a := range t.Associations {
 			if a.SubnetId != nil {
 				m[*a.SubnetId] = aws.ToString(t.RouteTableId)
 			}
 		}
 	}
-	return m
+	return func(subnet string) string {
+		if id, ok := m[subnet]; ok {
+			return id
+		}
+		return main // of the VPC, for subnets without one of their own
+	}
 }
 
 func isMain(t types.RouteTable) bool {
@@ -130,13 +213,9 @@ func staticRoutes(t types.RouteTable) []cloud.Route {
 		if r.Origin != types.RouteOriginCreateRoute && r.Origin != types.RouteOriginCreateRouteTable {
 			continue
 		}
-		cidr := aws.ToString(r.DestinationCidrBlock)
-		if cidr == "" {
-			cidr = aws.ToString(r.DestinationIpv6CidrBlock)
-		}
-		dest, err := netip.ParsePrefix(cidr)
-		if err != nil {
-			continue // prefix list
+		dest, ok := destination(r)
+		if !ok {
+			continue
 		}
 		out = append(out, cloud.Route{
 			Dest:    dest,
@@ -146,6 +225,16 @@ func staticRoutes(t types.RouteTable) []cloud.Route {
 		})
 	}
 	return out
+}
+
+// destination returns false for a prefix list.
+func destination(r types.Route) (netip.Prefix, bool) {
+	cidr := aws.ToString(r.DestinationCidrBlock)
+	if cidr == "" {
+		cidr = aws.ToString(r.DestinationIpv6CidrBlock)
+	}
+	dest, err := netip.ParsePrefix(cidr)
+	return dest, err == nil
 }
 
 // SetRoute makes the route to dest in the given table, which must come from

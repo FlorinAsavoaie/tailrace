@@ -172,7 +172,9 @@ func (c *Controller) elect(ctx context.Context, s snapshot, t cloud.RouteTable, 
 // appointSecondaries chooses a secondary for each table we lead, and renews the
 // leases.
 func (c *Controller) appointSecondaries(ctx context.Context, leases map[string]cluster.Lease, s snapshot) {
-	if !s.me.Healthy || c.cfg.DryRun {
+	// One that has just been replaced for some table is about to be for the others.
+	// Another secondary would only get in the way of the one that is taking over.
+	if !s.me.Healthy || c.readiness.fenced || c.cfg.DryRun {
 		return
 	}
 	n := 0

@@ -35,8 +35,8 @@ const (
 // Network is the part of a cloud provider's network the controller needs.
 type Network interface {
 	// RouteTables returns the route tables of this router's network that are
-	// used by subnets.
-	RouteTables(context.Context) ([]cloud.RouteTable, error)
+	// used by subnets, and what this router reaches beyond that network.
+	RouteTables(context.Context) ([]cloud.RouteTable, cloud.Remote, error)
 	// SetRoute makes the route to dest in a table lead to nextHop, creating it
 	// if the table, as returned by RouteTables, has none.
 	SetRoute(ctx context.Context, table cloud.RouteTable, dest netip.Prefix, nextHop string) error
@@ -453,6 +453,7 @@ func (c *Controller) tableIDs() []string { return slices.Sorted(maps.Keys(c.tabl
 func (c *Controller) finishSync(r syncResult, now time.Time) {
 	if r.read {
 		c.changes.log("conflicts", errors.Join(r.conflicts...), "leaving these route tables alone", "no route tables with conflicts any more")
+		c.changes.log("remote", r.remoteErr, "not advertising what is behind transit gateways", "nothing keeps from advertising what is behind transit gateways any more")
 		var nothing error
 		if len(r.tables) == 0 {
 			nothing = errors.New("no route table has subnets that may be advertised")
