@@ -149,11 +149,13 @@ a router with its Tailscale state in memory logs in again after a reboot.
 
 ## Installing
 
-On Amazon Linux 2023, add the package repository, which also brings that of
-Tailscale, and install the package:
+On Amazon Linux 2023, add the package repositories of Tailscale, which tailrace
+requires, and of tailrace, and install the package:
 
 ```sh
 sudo dnf install -y 'dnf-command(config-manager)'
+sudo dnf config-manager --add-repo \
+  https://pkgs.tailscale.com/stable/amazon-linux/2023/tailscale.repo
 sudo dnf config-manager --add-repo \
   https://rpm.easyhacks.net/tailrace/amzn2023/tailrace.repo
 sudo dnf install -y tailrace
