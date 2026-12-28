@@ -1,0 +1,75 @@
+name: Package repository
+
+on:
+  # release.yml starts it this way, because what a workflow does with its own token
+  # doesn't trigger others.
+  workflow_dispatch:
+  # What people do to releases.
+  release:
+    types: [published, unpublished, deleted, edited, prereleased, released]
+  schedule:
+    # In case a change went unnoticed.
+    - cron: "41 4 * * *"
+
+permissions: {}
+
+# One after the other, so that the last to deploy has also read the releases last.
+concurrency:
+  group: repository-${{ github.event_name == 'release' && github.run_id || 'main' }}
+  cancel-in-progress: false
+
+jobs:
+  # These events run on the release's tag, but only main may deploy.
+  restart:
+    name: Restart on main
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # start the workflow
+    steps:
+      - run: gh workflow run repository.yml --ref main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+
+  build:
+    name: Build
+    if: github.event_name != 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pages: read # find out the URL
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+        id: pages
+      - run: sudo apt-get update && sudo apt-get install -y createrepo-c
+      # The URL is http unless the settings enforce HTTPS. Nothing is signed, so
+      # nobody should use that.
+      - run: deploy/rpm/repository/build.sh "https://${URL#*://}" site
+        env:
+          URL: ${{ steps.pages.outputs.base_url }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: site
+
+  deploy:
+    name: Deploy
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    permissions:
+      pages: write # deploy
+      id-token: write # prove where it comes from
+    steps:
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        id: deploy
