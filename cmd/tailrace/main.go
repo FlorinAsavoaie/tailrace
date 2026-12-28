@@ -2,6 +2,7 @@
 // the work of connecting a cloud network's route tables to a tailnet.
 //
 // It is configured by environment variables, which package config describes.
+// "tailrace check-config" only checks these.
 package main
 
 import (
@@ -12,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -23,6 +25,9 @@ import (
 
 func main() {
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	if slices.Equal(os.Args[1:], []string{"check-config"}) {
+		os.Exit(checkConfig(os.Environ(), log))
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -32,10 +37,27 @@ func main() {
 	}
 }
 
+// checkConfig returns an exit code that suits systemd's ExecCondition=: 0 for a
+// valid configuration, 1 to skip the start because there is none, and 255 to fail
+// because it is wrong.
+func checkConfig(environ []string, log *slog.Logger) int {
+	_, err := config.Parse(environ)
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, config.ErrNone):
+		log.Info("not configured", "reason", err)
+		return 1
+	default:
+		log.Error("invalid configuration", "err", err)
+		return 255
+	}
+}
+
 func run(ctx context.Context, args, environ []string, log *slog.Logger) error {
 	if len(args) > 0 {
 		// Ignoring something like -dry-run would be dangerous.
-		return errors.New("arguments are not supported, use " + config.Prefix + "* environment variables")
+		return errors.New("the only argument is check-config, for everything else use " + config.Prefix + "* environment variables")
 	}
 	cfg, err := config.Parse(environ)
 	if err != nil {

@@ -29,10 +29,9 @@ jobs:
           go-version-file: go.mod
           # Other workflows can write to the cache.
           cache: false
-      - run: make build
-      - name: Add the systemd unit and checksums
+      - run: make rpm VERSION="${GITHUB_REF_NAME#v}"
+      - name: Add checksums
         run: |
-          cp deploy/systemd/tailrace.service dist/
           cd dist
           sha256sum -- * > ../SHA256SUMS
           mv ../SHA256SUMS .

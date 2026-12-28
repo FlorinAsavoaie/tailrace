@@ -55,9 +55,12 @@ type Config struct {
 	DryRun bool
 }
 
+// ErrNone means that there is no configuration at all, as opposed to a wrong one.
+var ErrNone = errors.New("no " + Prefix + "* variable is set")
+
 // Parse reads the configuration from an environment in the form of os.Environ.
-// Its error covers everything that is wrong, not just the first problem. An
-// empty variable counts as not set.
+// Its error covers everything that is wrong, not just the first problem, or is
+// ErrNone. An empty variable gets its default.
 func Parse(environ []string) (*Config, error) {
 	vars := variables{}
 	for _, kv := range environ {
@@ -65,6 +68,10 @@ func Parse(environ []string) (*Config, error) {
 		if name, ok := strings.CutPrefix(name, Prefix); ok {
 			vars[name] = strings.TrimSpace(value)
 		}
+	}
+
+	if len(vars) == 0 {
+		return nil, ErrNone
 	}
 
 	var errs []error

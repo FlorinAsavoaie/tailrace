@@ -10,6 +10,7 @@ README.md is only for users. Anything about developing tailrace belongs here.
 
 ```sh
 make build   # dist/tailrace-linux-{amd64,arm64}
+make rpm     # also dist/tailrace.amzn2023.{x86_64,aarch64}.rpm, in Docker
 make test    # go vet, then all tests with the race detector
 make clean
 ```
@@ -26,8 +27,9 @@ MOTO_ENDPOINT=http://localhost:5000 make test
 ```
 
 [test/stack.yaml](test/stack.yaml) is the real thing: a VPC with an Auto
-Scaling group of three routers and a server in each zone. Empty its bucket before
-deleting it. README.md also links to it as the complete example of a setup.
+Scaling group of three routers and a server in each zone. The routers wait for
+`tailrace.amzn2023.aarch64.rpm` in its bucket. Empty that before
+deleting the stack. README.md also links to it as the complete example of a setup.
 
 ## Contributing and releasing
 
@@ -49,6 +51,17 @@ git tag -s v1.2.3 -m v1.2.3 && git push origin v1.2.3
 [release.yml](.github/workflows/release.yml) builds and publishes it. Neither tags
 nor releases can be changed afterwards, so fix a bad one with a new version. A
 version with a hyphen, such as `v1.2.3-rc.1`, becomes a prerelease.
+
+## The package
+
+[deploy/rpm](deploy/rpm) packages the binaries for Amazon Linux 2023, and the build
+fails if the result can't be installed there together with Tailscale. The file
+names have no version, so that the URL of the latest one never changes.
+
+The service is enabled on installation, but `tailrace check-config` makes systemd
+skip it as long as nothing is configured. Its exit codes are those that
+`ExecCondition=` expects. An existing `/etc/default/tailrace`, such as from
+cloud-init, is kept.
 
 ## How the code is organized
 

@@ -1,0 +1,7 @@
+# What a subnet router needs. To change it, put a file of the same name into
+# /etc/sysctl.d.
+#
+# IPv6 forwarding isn't enabled, because Linux then ignores router advertisements,
+# from which instances get their IPv6 default route.
+net.ipv4.ip_forward = 1
+net.ipv4.conf.all.rp_filter = 0

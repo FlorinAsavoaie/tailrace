@@ -1,0 +1,35 @@
+# Configuration of tailrace, the same on all routers. The daemon doesn't run until
+# at least one variable is set here. After changing something:
+#
+#   systemctl restart tailrace
+#
+# https://github.com/FlorinAsavoaie/tailrace#configuration explains the variables.
+# Unless noted otherwise, the values below are the defaults. Lists are separated by
+# commas.
+
+# The DynamoDB table through which the routers coordinate. Required, no default.
+#TAILRACE_DYNAMODB_TABLE=tailscale-routers
+
+# Separates groups of routers that share a DynamoDB table.
+#TAILRACE_CLUSTER=default
+
+# Advertise only what is in these ranges. Empty means every subnet of the VPC.
+#TAILRACE_INCLUDE_CIDRS=
+
+# Don't advertise what is in these ranges, even if included.
+#TAILRACE_EXCLUDE_CIDRS=
+
+# What the VPC reaches through the tailnet.
+#TAILRACE_DESTINATIONS=100.64.0.0/10
+
+# The lifecycle hook with which an Auto Scaling group waits for new routers.
+#TAILRACE_LAUNCH_HOOK=
+
+# Serve only route tables of the router's own availability zone.
+#TAILRACE_SAME_ZONE_ONLY=false
+
+# Log changes instead of making them.
+#TAILRACE_DRY_RUN=false
+
+# Needed on hosts without IPv4 internet access. Not the default.
+#AWS_USE_DUALSTACK_ENDPOINT=true

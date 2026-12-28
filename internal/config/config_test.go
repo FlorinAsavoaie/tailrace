@@ -60,13 +60,20 @@ func TestParseEverything(t *testing.T) {
 	}
 }
 
+func TestParseNone(t *testing.T) {
+	if _, err := Parse([]string{"PATH=/bin"}); err != ErrNone {
+		t.Errorf("err = %v, want %v", err, ErrNone)
+	}
+}
+
 func TestParseRejects(t *testing.T) {
 	const table = "DYNAMODB_TABLE=x"
 	for name, tc := range map[string]struct {
 		vars []string
 		want []string
 	}{
-		"nothing set":      {nil, []string{"DYNAMODB_TABLE: not set"}},
+		"no table":         {[]string{"CLUSTER=x"}, []string{"DYNAMODB_TABLE: not set"}},
+		"empty table":      {[]string{"DYNAMODB_TABLE="}, []string{"DYNAMODB_TABLE: not set"}},
 		"unknown variable": {[]string{table, "ROUTE_TABLES=x"}, []string{"ROUTE_TABLES: unknown variable"}},
 		"unknown provider": {[]string{"PROVIDER=dc"}, []string{`unknown provider "dc"`}},
 		"host bits":        {[]string{table, "DESTINATIONS=100.64.0.1/10"}, []string{"did you mean 100.64.0.0/10"}},
