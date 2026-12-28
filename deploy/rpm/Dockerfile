@@ -1,6 +1,6 @@
 # Packages the binaries of make build for Amazon Linux 2023. Use make rpm.
 
-FROM amazonlinux:2023@sha256:e07470f44106801bb05869f234fb902712e1aaf5dc6c55d57bfe0c098caab92c AS base
+FROM amazonlinux:2023.12.20261217.0@sha256:420626b3a88df1e5f87b9edb925aabe5ba35d1637b7ada340221f84895b61586 AS base
 
 FROM base AS build
 RUN dnf install -y rpm-build systemd-rpm-macros
