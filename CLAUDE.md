@@ -42,15 +42,17 @@ name, so rename them in both places, and the results of
 Actions must be pinned to a full commit hash, and only those of GitHub and the
 ones listed in the settings under Actions may run.
 
-To release, push a signed tag of a commit on `main`:
+To release what is on `main`:
 
 ```sh
-git tag -s v1.2.3 -m v1.2.3 && git push origin v1.2.3
+gh workflow run release.yml --ref main -f version=v1.2.3
 ```
 
-[release.yml](.github/workflows/release.yml) builds and publishes it. Neither tags
-nor releases can be changed afterwards, so fix a bad one with a new version. A
-version with a hyphen, such as `v1.2.3-rc.1`, becomes a prerelease.
+[release.yml](.github/workflows/release.yml) builds it, and then creates the release
+together with its tag. Don't create either by hand: releases are immutable, so
+nothing can be added to one that is published. Neither tags nor releases can be
+changed afterwards, so fix a bad one with a new version. A version with a hyphen,
+such as `v1.2.3-rc.1`, becomes a prerelease.
 
 ## The package
 
